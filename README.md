@@ -245,7 +245,7 @@ Sources:
 
 | Source | What it reads |
 |--------|---------------|
-| `upnext` | Apple TV app Up Next via tv.apple.com. Covers apps that report to the TV app (Apple TV+, iTunes, Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all your Apple devices. "Next episode" at E*n* confirms E*n*−1; other earlier episodes are only implied and go to review |
+| `upnext` | Apple TV app Up Next via tv.apple.com. Covers apps that report to the TV app (Apple TV+, iTunes, Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all your Apple devices. "Next episode" at E*n* confirms E*n*−1, even if E*n* is upcoming. Other earlier episodes are only implied and go to review. If a show disappears from Up Next after its latest episode, the shelf provides no watch to import. |
 | `netflix` | Viewing Activity for one profile (accounts are shared, so set `profile`) |
 | `hbomax` | Per-episode completion for shows seen in Up Next or HBO Max's Continue Watching; verifies the session is on `profile` |
 | `paramount` | Keep Watching row; an episode at or past `min_progress` percent counts as watched; verifies the session is on `profile` |

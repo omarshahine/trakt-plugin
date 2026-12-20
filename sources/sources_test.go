@@ -267,6 +267,41 @@ func TestUpNextOnlyConfirmsPreviousEpisode(t *testing.T) {
 	}
 }
 
+func TestUpNextWeeklyEpisode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		items string
+		want  int
+	}{
+		{
+			name: "pointer to upcoming episode",
+			items: `[{"type":"Episode","showTitle":"Weekly Show","seasonNumber":1,
+				"episodeNumber":4,"context":"NextEpisode","timestamp":1790000000000,
+				"releaseDate":1790604800000}]`,
+			want: 3,
+		},
+		{name: "show absent from shelf", items: `[]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"data":{"shelf":{"items":` + tt.items + `}}}`)
+			items, _, _, err := ParseUpNext(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			watches := InferUpNext(items)
+			if len(watches) != tt.want {
+				t.Fatalf("expected %d watches, got %+v", tt.want, watches)
+			}
+			if tt.want == 0 {
+				return
+			}
+			if latest := watches[2]; latest.Episode != 3 || latest.Inferred || latest.NeedsReview {
+				t.Errorf("expected episode 3 to be confirmed, got %+v", latest)
+			}
+		})
+	}
+}
+
 func TestNormalizeKeepsNonLatinDistinct(t *testing.T) {
 	a, b := Normalize("東京"), Normalize("京都")
 	if a == "" || b == "" || a == b {
