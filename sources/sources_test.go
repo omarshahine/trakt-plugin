@@ -268,6 +268,8 @@ func TestUpNextOnlyConfirmsPreviousEpisode(t *testing.T) {
 }
 
 func TestUpNextWeeklyEpisode(t *testing.T) {
+	now := time.Now()
+	release := now.Add(7 * 24 * time.Hour)
 	for _, tt := range []struct {
 		name  string
 		items string
@@ -275,9 +277,9 @@ func TestUpNextWeeklyEpisode(t *testing.T) {
 	}{
 		{
 			name: "pointer to upcoming episode",
-			items: `[{"type":"Episode","showTitle":"Weekly Show","seasonNumber":1,
-				"episodeNumber":4,"context":"NextEpisode","timestamp":1790000000000,
-				"releaseDate":1790604800000}]`,
+			items: fmt.Sprintf(`[{"type":"Episode","showTitle":"Weekly Show","seasonNumber":1,
+				"episodeNumber":4,"context":"NextEpisode","timestamp":%d,
+				"releaseDate":%d}]`, now.UnixMilli(), release.UnixMilli()),
 			want: 3,
 		},
 		{name: "show absent from shelf", items: `[]`},
