@@ -442,7 +442,7 @@ func TestUpNextNextSeason(t *testing.T) {
 		{"next season", item("NextSeason", 3, 1), 2, 1},
 		{"first season", item("NextSeason", 1, 1), 0, 1},
 		{"mid-season", item("NextSeason", 3, 2), 0, 1},
-		{"specials", item("NextSeason", 0, 1), 0, 0},
+		{"specials", item("Continue", 0, 4), 0, 1},
 		{"unknown context", item("JustAdded", 3, 1), 0, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

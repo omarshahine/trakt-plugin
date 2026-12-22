@@ -18,54 +18,35 @@ const maxCatchUpEpisodes = 10
 
 type seasonEp struct{ season, episode int }
 
-// position is one place in a show that Up Next points at. Several apps may
-// report the same one.
-type position struct {
-	titles []string  // the episode titles the service gave
-	when   time.Time // the earliest report
-}
-
-func addPosition(all map[int]map[seasonEp]*position, id int, p sources.Pointer) {
-	if all[id] == nil {
-		all[id] = map[seasonEp]*position{}
-	}
-	key := seasonEp{p.Season, p.Episode}
-	pos := all[id][key]
-	if pos == nil {
-		pos = &position{when: p.When}
-		all[id][key] = pos
-	}
-	if p.When.Before(pos.when) {
-		pos.when = p.When
-	}
-	// A show title in the episode field says nothing about the episode.
-	if sources.Normalize(p.EpisodeTitle) != sources.Normalize(p.ShowTitle) {
-		pos.titles = append(pos.titles, p.EpisodeTitle)
-	}
-}
-
 // titleAgreement says whether a service's episode title supports the idea
 // that it numbers the show the way Trakt does.
 type titleAgreement int
 
 const (
-	titleUnknown titleAgreement = iota // missing, generic, or only partly equal
+	titleUnknown titleAgreement = iota // missing, generic, repeated, or only partly equal
 	titleMatches
 	titleDiffers
 )
 
-// titleCheck compares the service's titles for a position with Trakt's title
-// for the same season and episode number. Any difference wins.
-func (p *position) titleCheck(seasons []api.SeasonEpisodes, at seasonEp) titleAgreement {
-	out := titleUnknown
-	if p == nil {
-		return out
-	}
+// checkTitles compares the titles a service gave for a position with Trakt's
+// for the same numbers. Any difference wins, and a position Trakt does not
+// list differs. Only a title that occurs once in the show proves anything.
+func checkTitles(seasons []api.SeasonEpisodes, at seasonEp, titles []string) titleAgreement {
 	ep, ok := findEpisode(seasons, at)
 	if !ok {
-		return out
+		return titleDiffers
 	}
-	for _, t := range p.titles {
+	uses := map[string]int{}
+	for _, s := range seasons {
+		for _, e := range s.Episodes {
+			uses[sources.Normalize(e.Title)]++
+		}
+	}
+	out := titleUnknown
+	for _, t := range titles {
+		if uses[sources.Normalize(t)] > 1 || uses[sources.Normalize(ep.title)] > 1 {
+			continue
+		}
 		switch compareTitles(t, ep.title) {
 		case titleDiffers:
 			return titleDiffers
@@ -95,84 +76,77 @@ func compareTitles(service, trakt string) titleAgreement {
 	return titleDiffers
 }
 
-// catchUpRun returns the implied episodes that may be written without
-// approval, with their air dates: the unbroken run in one season from the
-// highest episode in history, plus one, up to the end of what the pointer
-// implies. It returns nil, leaving everything held, when:
-//   - the show has pointers at different positions (which one is current, or
-//     whose it is, is unknown);
-//   - the season has no logged episode, or is season 0;
-//   - a later season is logged, so the pointer went back (a rewatch) and the
-//     missing episodes are gaps like any other below the latest play;
-//   - the run is longer than maxCatchUpEpisodes;
-//   - the service seems to number the show differently: Trakt does not list
-//     the pointer's episode or gives it a clearly different title, or an
-//     episode of the run had not aired at the pointer's time. A finished
-//     season needs more, a matching title, because a service that splits one
-//     Trakt season in two would otherwise claim the second half.
+// inferredWrites is the one rule for writing episodes that Up Next only
+// implies. It returns those that may be written without approval; the caller
+// holds the rest. A held episode costs one approval, a wrong one damages the
+// history, so nothing may contradict the pointer and history or a title must
+// support it.
 //
-// seasons is only called when a run survives the cheaper checks.
-func catchUpRun(fresh []syncPlanned, watched map[string]bool, positions map[seasonEp]*position, seasons func() []api.SeasonEpisodes) map[seasonEp]time.Time {
-	if len(positions) != 1 {
-		return nil
-	}
-	season, end, seasonEnd := 0, 0, false
-	for _, p := range fresh {
-		if p.NeedsReview && p.runEnd > 0 {
-			season, end, seasonEnd = p.Season, p.runEnd, p.seasonEnd // one position, so one season and one end
+// Contradictions, which hold everything:
+//   - the show has pointers at different positions, specials included;
+//   - Trakt does not list the pointer's episode, or its title clearly differs.
+//
+// The last episode of a finished season is written if it had aired by the
+// pointer's time and either the title matches or the episode before it is in
+// history. Services split seasons, so without a match nothing else is.
+//
+// Earlier episodes are written only as an unbroken run that starts after the
+// highest one in history for that season, is at most maxCatchUpEpisodes long
+// and had aired by the pointer's time. A later logged season means the
+// pointer went back (a rewatch), so what is missing is a gap, not a run.
+//
+// seasons is only called when something could be written.
+func inferredWrites(fresh []syncPlanned, watched map[string]bool, positions map[seasonEp][]string, seasons func() []api.SeasonEpisodes) map[seasonEp]bool {
+	var from *syncPlanned
+	for i := range fresh {
+		if fresh[i].NeedsReview && fresh[i].runEnd > 0 {
+			from = &fresh[i] // one position, so any episode gives season, end and time
 			break
 		}
 	}
-	if season <= 0 {
+	if from == nil || len(positions) != 1 {
 		return nil
 	}
-	highest := 0
+	season, end := from.Season, from.runEnd
+	highest, laterSeason := 0, false
 	for key := range watched {
 		var s, e int
 		if _, err := fmt.Sscanf(key, "%d:%d", &s, &e); err != nil {
 			continue
 		}
-		if s > season {
-			return nil
-		}
+		laterSeason = laterSeason || s > season
 		if s == season && e > highest {
 			highest = e
 		}
 	}
-	if highest == 0 || end <= highest || end-highest > maxCatchUpEpisodes {
+	run := !laterSeason && highest > 0 && highest < end && end-highest <= maxCatchUpEpisodes
+	if !run && !from.seasonEnd {
 		return nil
 	}
 
 	listed := seasons()
-	var when time.Time
-	for at, pos := range positions {
-		if _, ok := findEpisode(listed, at); !ok {
-			return nil
-		}
-		agreement := pos.titleCheck(listed, at)
-		if agreement == titleDiffers || (seasonEnd && agreement != titleMatches) {
-			return nil
-		}
-		when = pos.when
+	agreement := titleUnknown
+	for at, titles := range positions {
+		agreement = checkTitles(listed, at, titles)
 	}
-	run := map[seasonEp]time.Time{}
-	for e := highest + 1; e <= end; e++ {
-		at := seasonEp{season, e}
-		if !airedBy(listed, at, when) {
-			return nil
-		}
-		ep, _ := findEpisode(listed, at)
-		run[at] = *ep.aired
+	if agreement == titleDiffers {
+		return nil
 	}
-	return run
-}
-
-// finaleFollowsHistory reports whether p is the last episode of a finished
-// season and the episode before it is already in history. Then the finale is
-// the only thing the pointer can add, so it needs no proof of numbering.
-func finaleFollowsHistory(p syncPlanned, watched map[string]bool, seasons func(int) []api.SeasonEpisodes) bool {
-	return p.seasonEnd && p.Episode == p.runEnd && watched[fmt.Sprintf("%d:%d", p.Season, p.Episode-1)] &&
-		airedBy(seasons(p.TraktID), seasonEp{p.Season, p.Episode}, p.at)
+	write := map[seasonEp]bool{}
+	if from.seasonEnd {
+		finale := seasonEp{season, end}
+		if airedBy(listed, finale, from.at) && (agreement == titleMatches || watched[fmt.Sprintf("%d:%d", season, end-1)]) {
+			write[finale] = true
+		}
+		run = run && agreement == titleMatches
+	}
+	for e := highest + 1; run && e <= end; e++ {
+		run = airedBy(listed, seasonEp{season, e}, from.at)
+	}
+	for e := highest + 1; run && e <= end; e++ {
+		write[seasonEp{season, e}] = true
+	}
+	return write
 }
 
 // finishedSeason lists the episode numbers of a season the viewer finished,
@@ -228,9 +202,9 @@ func airedBy(seasons []api.SeasonEpisodes, at seasonEp, t time.Time) bool {
 // its time, and the real times are unknown. The last one keeps that time and
 // each earlier one gets a second less, so history sorts in episode order
 // without inventing viewing hours. If that would move any of them to the
-// previous local day, out of the since window or before it aired, the whole
-// run keeps the pointer's time.
-func spaceRuns(eps []syncPlanned, since time.Duration, now time.Time) {
+// previous local day, out of the since window or before its air date (or the
+// air date is unknown), the whole run keeps the pointer's time.
+func spaceRuns(eps []syncPlanned, since time.Duration, now time.Time, seasons func() []api.SeasonEpisodes) {
 	type runKey struct {
 		season, end int
 		at          int64
@@ -242,26 +216,23 @@ func spaceRuns(eps []syncPlanned, since time.Duration, now time.Time) {
 			runs[k] = append(runs[k], i)
 		}
 	}
+	day := func(t time.Time) string { return t.In(time.Local).Format(time.DateOnly) }
 	for _, run := range runs {
-		sort.Slice(run, func(a, b int) bool { return eps[run[a]].Episode > eps[run[b]].Episode })
-		local := eps[run[0]].at.In(time.Local)
-		floor := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
-		if oldest := now.Add(-since); since > 0 && oldest.After(floor) {
-			floor = oldest
-		}
-		spaced := make([]time.Time, len(run))
-		fits := true
-		for n, i := range run {
-			spaced[n] = eps[i].at.Add(-time.Duration(n) * time.Second)
-			if spaced[n].Before(floor) || spaced[n].Before(eps[i].aired) {
-				fits = false
-			}
-		}
-		if !fits {
+		if len(run) == 1 {
 			continue
 		}
+		sort.Slice(run, func(a, b int) bool { return eps[run[a]].Episode > eps[run[b]].Episode })
+		at, fits := eps[run[0]].at, true
+		spaced := func(n int) time.Time { return at.Add(-time.Duration(n) * time.Second) }
 		for n, i := range run {
-			eps[i].WatchedAt = spaced[n].UTC().Format(time.RFC3339)
+			t := spaced(n)
+			fits = fits && day(t) == day(at) && (since <= 0 || now.Sub(t) <= since) &&
+				airedBy(seasons(), seasonEp{eps[i].Season, eps[i].Episode}, t)
+		}
+		for n, i := range run {
+			if fits {
+				eps[i].WatchedAt = spaced(n).UTC().Format(time.RFC3339)
+			}
 		}
 	}
 }

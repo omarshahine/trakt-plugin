@@ -284,6 +284,9 @@ func TestSyncCatchUp(t *testing.T) {
 		{name: "conflict through an override, both imply watches",
 			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two}, cfg: alias,
 			ptrs: []ptr{{context: "Continue", season: 1, episode: 6}, {context: "Continue", season: 1, episode: 4, show: "Harbour Lights"}}, held: "S01E03 S01E04 S01E05"},
+		{name: "a position at a special conflicts",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 6}, {context: "Continue", season: 0, episode: 2}}, held: "S01E03 S01E04 S01E05"},
 		{name: "same position through an override agrees",
 			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two}, cfg: alias,
 			ptrs: []ptr{{context: "Continue", season: 1, episode: 5}, {context: "Continue", season: 1, episode: 5, show: "Harbour Lights"}}, planned: "S1E3 S1E4"},
@@ -377,7 +380,19 @@ func TestSyncFinishedSeason(t *testing.T) {
 		{name: "unproven finale right after the logged episodes is added",
 			trakt: fakeTrakt{history: eps(1, 1, 7), seasons: map[int]int{1: 8, 2: 8}}, ptrs: titled("Episode 1"), planned: "S1E8"},
 		{name: "unproven finale is added past older gaps",
-			trakt: fakeTrakt{history: []seasonEp{{1, 1}, {1, 3}}, seasons: map[int]int{1: 4, 2: 8}}, ptrs: titled("Fog Signal"), planned: "S1E4", held: "S01E02"},
+			trakt: fakeTrakt{history: []seasonEp{{1, 1}, {1, 3}}, seasons: map[int]int{1: 4, 2: 8}}, ptrs: titled("-"), planned: "S1E4", held: "S01E02"},
+		{name: "different title holds the finale after logged episodes",
+			trakt: fakeTrakt{history: eps(1, 1, 7), seasons: map[int]int{1: 8, 2: 8}}, ptrs: titled(epTitle(1, 8)), held: "S01E08"},
+		{name: "conflicting position holds an unproven finale",
+			trakt: fakeTrakt{history: eps(1, 7, 7), seasons: map[int]int{1: 8, 2: 8}}, ptrs: append(titled("Episode 1"), ptr{context: "Continue", season: 1, episode: 4}),
+			held: "S01E01 S01E02 S01E03 S01E04 S01E05 S01E06 S01E08"},
+		{name: "conflicting position holds a finale with a matching title",
+			trakt: fakeTrakt{history: eps(1, 1, 7), seasons: map[int]int{1: 8, 2: 8}}, ptrs: append(next(2), ptr{context: "Continue", season: 2, episode: 4}),
+			held: "S01E08 S02E01 S02E02 S02E03"},
+		{name: "split season with a title the show repeats",
+			trakt: fakeTrakt{history: eps(1, 1, 6), seasons: split, titles: map[seasonEp]string{{1, 7}: "Premiere", {2, 1}: "Premiere"}}, ptrs: titled("Premiere"), held: secondHalf},
+		{name: "repeated title still allows the finale after logged episodes",
+			trakt: fakeTrakt{history: eps(1, 1, 7), seasons: map[int]int{1: 8, 2: 8}, titles: map[seasonEp]string{{1, 1}: "Premiere", {2, 1}: "Premiere"}}, ptrs: titled("Premiere"), planned: "S1E8"},
 		{name: "season not aired at the pointer time is held",
 			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 4, 2: 8}, aired: map[seasonEp]string{{1, 3}: late, {1, 4}: late}}, ptrs: next(2), held: "S01E03 S01E04"},
 		{name: "finale not aired at the pointer time is held after logged episodes",
@@ -476,6 +491,54 @@ func TestSyncRunDateLimits(t *testing.T) {
 				t.Errorf("watched_at = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// Approved runs skip the catch-up rule but keep the date limits.
+func TestSyncApprovedRunDates(t *testing.T) {
+	at := func(offset time.Duration) string { return testWhen.Add(offset).Format(time.RFC3339) }
+	for _, tt := range []struct {
+		name, aired string // of E3
+		want        []string
+	}{
+		{"aired well before", testAired, []string{at(-2 * time.Second), at(-time.Second), at(0)}},
+		{"aired at the pointer time", at(0), []string{at(0), at(0), at(0)}},
+		{"aired after the pointer time", at(time.Hour), []string{at(0), at(0), at(0)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 8}, aired: map[seasonEp]string{{1, 3}: tt.aired}}
+			rep := plan(t, f, &sources.Config{Allow: []string{testShow}}, nil, ptr{context: "Continue", season: 1, episode: 6})
+			var got []string
+			for _, p := range rep.Planned {
+				got = append(got, p.WatchedAt)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("watched_at = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Santiago skips midnight on 2025-09-07: the day starts at 01:00.
+func TestSpaceRunsWithoutMidnight(t *testing.T) {
+	zone, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Skip("no time zone data")
+	}
+	saved := time.Local
+	time.Local = zone
+	defer func() { time.Local = saved }()
+	at := time.Date(2025, 9, 7, 1, 0, 0, 0, zone)
+	aired := at.Add(-24 * time.Hour)
+	var season api.SeasonEpisodes
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"number":1,"episodes":[{"number":1,"first_aired":%q},{"number":2,"first_aired":%q}]}`,
+		aired.Format(time.RFC3339), aired.Format(time.RFC3339))), &season); err != nil {
+		t.Fatal(err)
+	}
+	run := []syncPlanned{{Season: 1, Episode: 1, runEnd: 2, at: at, WatchedAt: "same"}, {Season: 1, Episode: 2, runEnd: 2, at: at, WatchedAt: "same"}}
+	spaceRuns(run, 0, at, func() []api.SeasonEpisodes { return []api.SeasonEpisodes{season} })
+	if run[0].WatchedAt != "same" || run[1].WatchedAt != "same" {
+		t.Errorf("run was spaced across the day: %+v", run)
 	}
 }
 
