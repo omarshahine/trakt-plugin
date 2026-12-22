@@ -260,6 +260,7 @@ Safety rules, in order: titles on `deny` are dropped; items older than `since` a
 - a show with two different positions in Up Next, specials included, even under two titles that `overrides` maps to one Trakt show
 - a run with an episode that had not aired at the position's time
 - a position Trakt does not list, or lists with a clearly different episode title, which means the service numbers the show differently
+- every run, when Up Next could not be read completely or a Trakt title lookup failed, because a second position could be missing
 
 A missing or generic title ("Episode 5") neither proves nor contradicts anything, and neither does a matching title that the show uses more than once. Specials (season 0) are never inferred.
 
@@ -282,7 +283,7 @@ trakt-cli sync --json > sync.json; status=$?
 jq -r '.pending_review[].hold_keys[]' sync.json | sort -u
 ```
 
-A failed source or a temporary Trakt error can leave holds out of a run. Replace your saved keys only when `status` is 0 and `unresolved` is missing or empty. Otherwise add the new keys to them: an extra saved key is harmless.
+Always add new keys to the saved ones, and never replace the saved set: a run can leave out holds, for example after a temporary error.
 
 Config (`~/.config/trakt-cli/sync.yaml`, or `TRAKT_SYNC_CONFIG`):
 

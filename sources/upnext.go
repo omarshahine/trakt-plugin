@@ -45,6 +45,9 @@ func (u *UpNext) Name() string { return "upnext" }
 
 const tvBase = "https://tv.apple.com"
 
+// maxShelfPages bounds the Up Next read.
+const maxShelfPages = 20
+
 var jwtRe = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`)
 
 func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
@@ -114,7 +117,7 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 	var all []upNextItem
 	channels := map[string]string{}
 	next := ""
-	for i := 0; i < 20; i++ {
+	for i := 0; i < maxShelfPages; i++ {
 		q := url.Values{}
 		for k, v := range params {
 			q[k] = v
@@ -137,10 +140,10 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 		for k, v := range ch {
 			channels[k] = v
 		}
-		if tok == "" {
+		next = tok
+		if next == "" {
 			break
 		}
-		next = tok
 	}
 
 	u.Unlabeled = map[string]time.Time{}
@@ -152,6 +155,10 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 		}
 	}
 	u.Pointers = UpNextPointers(all)
+	if next != "" {
+		// Still return what was read: confirmed watches hold on their own.
+		return InferUpNext(all), fmt.Errorf("tv.apple.com Up Next: more than %d pages, list is incomplete", maxShelfPages)
+	}
 	return InferUpNext(all), nil
 }
 

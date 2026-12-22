@@ -186,7 +186,8 @@ func runSync(cmd *cobra.Command, _ []string) error {
 	}
 
 	client := api.NewAPIClient()
-	if err := planSync(rep, &client, cfg, watches, upnext.Pointers, syncPlanOpts{now: now, since: since, maxNew: maxNew}); err != nil {
+	if err := planSync(rep, &client, cfg, watches, upnext.Pointers, syncPlanOpts{
+		now: now, since: since, maxNew: maxNew, holdInferred: rep.Sources["upnext"].Error != ""}); err != nil {
 		return err
 	}
 
@@ -218,6 +219,9 @@ type syncPlanOpts struct {
 	now    time.Time
 	since  time.Duration
 	maxNew int
+	// holdInferred is set when the Up Next list is incomplete, so a
+	// conflicting position could be missing.
+	holdInferred bool
 }
 
 // planSync decides what to write. It fills rep.Planned, rep.PendingReview and
@@ -358,7 +362,11 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 		// approval.
 		if !cfg.Allowed(showTitles[id]) {
 			var auto, weak []syncPlanned
-			write := inferredWrites(fresh, watched, positions[id], seasons)
+			// A failed title lookup can hide a conflicting position too.
+			var write map[seasonEp]bool
+			if !opts.holdInferred && !res.failed {
+				write = inferredWrites(fresh, watched, positions[id], seasons)
+			}
 			for _, p := range fresh {
 				if write[seasonEp{p.Season, p.Episode}] {
 					p.NeedsReview = false
@@ -609,6 +617,10 @@ type resolver struct {
 	path   string
 	cache  map[string]resolved
 	dirty  bool
+	// tried holds the titles already searched, so each gets one answer per
+	// run. failed is set when a lookup ended in an error, not in no match.
+	tried  map[string]bool
+	failed bool
 	eps    map[int][]api.SeasonEpisodes
 	// owned holds Trakt ids the user already has plays for, per kind,
 	// loaded lazily to break same-title ties.
@@ -621,7 +633,7 @@ type resolved struct {
 }
 
 func newResolver(c *api.APIClient, cfg *sources.Config) *resolver {
-	r := &resolver{client: c, cfg: cfg, cache: map[string]resolved{}, eps: map[int][]api.SeasonEpisodes{}}
+	r := &resolver{client: c, cfg: cfg, cache: map[string]resolved{}, tried: map[string]bool{}, eps: map[int][]api.SeasonEpisodes{}}
 	if dir, err := os.UserCacheDir(); err == nil {
 		r.path = filepath.Join(dir, "trakt-cli", "sync-map-v2.json") // v2: ambiguity-aware; v1 entries may be first-match guesses
 		if b, err := os.ReadFile(r.path); err == nil {
@@ -659,8 +671,13 @@ func (r *resolver) lookup(kind, title string, year int) (int, string, bool) {
 	if hit, ok := r.cache[key]; ok {
 		return hit.ID, hit.Title, hit.ID != 0
 	}
+	if r.tried[key] {
+		return 0, "", false
+	}
+	r.tried[key] = true
 	results, err := r.client.Search(title, kind)
 	if err != nil {
+		r.failed = true
 		return 0, "", false
 	}
 	want := sources.Normalize(title)
@@ -724,22 +741,23 @@ func (r *resolver) ownedIDs(kind string) map[int]bool {
 		return ids
 	}
 	ids := map[int]bool{}
+	var err error
 	switch kind {
 	case "show":
-		if slug, err := r.client.GetUserSlug(); err == nil {
-			if watched, err := r.client.GetUserWatched(slug, "shows"); err == nil {
-				for _, w := range watched {
-					if w.Show != nil {
-						ids[w.Show.Ids.Trakt] = true
-					}
-				}
+		var slug string
+		var watched []api.WatchedShow
+		if slug, err = r.client.GetUserSlug(); err == nil {
+			watched, err = r.client.GetUserWatched(slug, "shows")
+		}
+		for _, w := range watched {
+			if w.Show != nil {
+				ids[w.Show.Ids.Trakt] = true
 			}
 		}
 	case "movie":
-		if seen, err := watchedMovieIDs(r.client); err == nil {
-			ids = seen
-		}
+		ids, err = watchedMovieIDs(r.client)
 	}
+	r.failed = r.failed || err != nil
 	r.owned[kind] = ids
 	return ids
 }

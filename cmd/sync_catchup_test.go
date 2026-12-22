@@ -31,6 +31,8 @@ type fakeTrakt struct {
 	unaired   map[int]int
 	seasonErr bool
 	movies    []string
+	// searchErrs is how many searches for a show title fail first.
+	searchErrs map[string]int
 	// titles and aired override an episode's title and air date.
 	titles map[seasonEp]string
 	aired  map[seasonEp]string
@@ -54,6 +56,11 @@ func (f *fakeTrakt) client(t *testing.T) *api.APIClient {
 		var out interface{}
 		switch {
 		case r.URL.Path == "/search/show":
+			if q := r.URL.Query().Get("query"); f.searchErrs[q] > 0 {
+				f.searchErrs[q]--
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			out = []map[string]interface{}{{"type": "show", "show": map[string]interface{}{"title": testShow, "ids": map[string]int{"trakt": 7}}}}
 		case r.URL.Path == "/search/movie":
 			var res []map[string]interface{}
@@ -115,6 +122,11 @@ type ptr struct {
 // plan runs Up Next pointers through the real parser and planner.
 func plan(t *testing.T, f *fakeTrakt, cfg *sources.Config, extra []sources.Watch, ptrs ...ptr) *syncReport {
 	t.Helper()
+	return planList(t, false, f, cfg, extra, ptrs...)
+}
+
+func planList(t *testing.T, incomplete bool, f *fakeTrakt, cfg *sources.Config, extra []sources.Watch, ptrs ...ptr) *syncReport {
+	t.Helper()
 	var items []map[string]interface{}
 	for _, p := range ptrs {
 		when := p.when
@@ -148,7 +160,7 @@ func plan(t *testing.T, f *fakeTrakt, cfg *sources.Config, extra []sources.Watch
 	rep := &syncReport{}
 	watches := append(sources.InferUpNext(parsed), extra...)
 	err = planSync(rep, f.client(t), cfg, watches, sources.UpNextPointers(parsed),
-		syncPlanOpts{now: testNow, since: 30 * 24 * time.Hour, maxNew: defaultMaxNewShowEpisodes})
+		syncPlanOpts{now: testNow, since: 30 * 24 * time.Hour, maxNew: defaultMaxNewShowEpisodes, holdInferred: incomplete})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,6 +347,48 @@ func TestSyncCatchUp(t *testing.T) {
 			}
 			if len(tt.trakt.movies) > 0 && (len(rep.PendingReview) != 1 || !reflect.DeepEqual(rep.PendingReview[0].HoldKeys, []string{"movie:90"})) {
 				t.Errorf("movie hold = %+v", rep.PendingReview)
+			}
+		})
+	}
+}
+
+// When a conflicting position could be missing, nothing inferred is written.
+// Confirmed watches still are.
+func TestSyncHoldsWhenPositionsMayBeMissing(t *testing.T) {
+	const other = "Paper Comets"
+	here := ptr{context: "NextEpisode", season: 1, episode: 6}
+	for _, tt := range []struct {
+		name          string
+		incomplete    bool
+		searchErrs    map[string]int
+		ptrs          []ptr
+		planned, held string
+		unresolved    []string
+	}{
+		{name: "one failed lookup of a title with two positions",
+			searchErrs: map[string]int{testShow: 1}, ptrs: []ptr{{context: "Continue", season: 1, episode: 4}, here},
+			unresolved: []string{"show: " + testShow}},
+		{name: "failed lookup of another title",
+			searchErrs: map[string]int{other: 1}, ptrs: []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
+			planned: "S1E5", held: "S01E03 S01E04"},
+		{name: "another title without a match",
+			ptrs:    []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
+			planned: "S1E3 S1E4 S1E5"},
+		{name: "incomplete list", incomplete: true, ptrs: []ptr{here}, planned: "S1E5", held: "S01E03 S01E04"},
+		{name: "incomplete list, finished season", incomplete: true, ptrs: []ptr{{context: "NextSeason", season: 2, episode: 1}},
+			held: "S01E03 S01E04 S01E05 S01E06 S01E07 S01E08"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 8, 2: 8}, searchErrs: tt.searchErrs}
+			rep := planList(t, tt.incomplete, f, nil, nil, tt.ptrs...)
+			if got := plannedEpisodes(rep); got != tt.planned {
+				t.Errorf("planned = %q, want %q", got, tt.planned)
+			}
+			if got := heldEpisodes(rep); got != tt.held {
+				t.Errorf("held = %q, want %q", got, tt.held)
+			}
+			if !reflect.DeepEqual(rep.Unresolved, tt.unresolved) {
+				t.Errorf("unresolved = %v, want %v", rep.Unresolved, tt.unresolved)
 			}
 		})
 	}

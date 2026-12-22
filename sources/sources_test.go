@@ -1,8 +1,11 @@
 package sources
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -459,6 +462,51 @@ func TestUpNextNextSeason(t *testing.T) {
 			}
 			if len(got) != 1 || !got[0].SeasonEnd || got[0].Season != tt.season || got[0].Episode != 0 || got[0].NeedsReview || got[0].Inferred {
 				t.Errorf("got %+v", got)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpNextReportsUnreadPages(t *testing.T) {
+	orig := httpClient.Transport
+	t.Cleanup(func() { httpClient.Transport = orig })
+	for _, tt := range []struct {
+		name  string
+		pages int
+		fails bool
+	}{
+		{"last allowed page", maxShelfPages, false},
+		{"one page too many", maxShelfPages + 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			read := 0
+			httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body := `"eyJsynthetic0.eyJsynthetic0.synthetic00"`
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/configurations"):
+					body = `{"data":{"userProps":{"activeUser":{}}}}`
+				case strings.HasSuffix(r.URL.Path, "/uts.col.UpNext"):
+					read++
+					next := ""
+					if read < tt.pages {
+						next = "more"
+					}
+					body = fmt.Sprintf(`{"data":{"shelf":{"nextToken":%q,"items":[{"type":"Episode","showTitle":"Show %d","seasonNumber":1,"episodeNumber":2,"context":"NextEpisode"}]}}}`, next, read)
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			u := &UpNext{Cookies: func(context.Context, string) (Cookies, error) { return Cookies{"media-user-token": "synthetic"}, nil }}
+			got, err := u.Fetch(context.Background())
+			if (err != nil) != tt.fails {
+				t.Errorf("err = %v, want failure %v", err, tt.fails)
+			}
+			// What was read is still returned, so confirmed watches sync.
+			if read != maxShelfPages || len(got) != maxShelfPages || len(u.Pointers) != maxShelfPages {
+				t.Errorf("read %d pages, %d watches, %d pointers", read, len(got), len(u.Pointers))
 			}
 		})
 	}
