@@ -308,7 +308,9 @@ sources:
 | `--config` | Config path | `~/.config/trakt-cli/sync.yaml` |
 | `--max-new-show-episodes` | Skip an approved never-logged show if more episodes than this would be added | 25 |
 
-Exit status is non-zero when any source fails (other sources still sync), which suits a scheduled job. Same-title matches (remakes, reboots) are left unresolved rather than guessed; pin them with `overrides: {"Title": <trakt id>}`.
+Exit status is non-zero when any source fails (other sources still sync), which suits a scheduled job. A live sync takes an exclusive lock for the current home directory before fetching sources. A second live sync exits with status 1 and reports `another sync is already running`. The lock is released when the first process exits. `--dry-run` skips the lock.
+
+Same-title matches (remakes, reboots) are left unresolved rather than guessed; pin them with `overrides: {"Title": <trakt id>}`.
 
 ## AI Agent Plugins
 

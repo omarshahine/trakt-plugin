@@ -33,6 +33,8 @@ type fakeTrakt struct {
 	movies    []string
 	// searchErrs is how many searches for a show title fail first.
 	searchErrs map[string]int
+	// ambiguousShow returns two exact matches whose history tie-breaker fails.
+	ambiguousShow string
 	// titles and aired override an episode's title and air date.
 	titles map[seasonEp]string
 	aired  map[seasonEp]string
@@ -61,6 +63,13 @@ func (f *fakeTrakt) client(t *testing.T) *api.APIClient {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			if q := r.URL.Query().Get("query"); f.ambiguousShow != "" && q == f.ambiguousShow {
+				out = []map[string]interface{}{
+					{"type": "show", "show": map[string]interface{}{"title": q, "ids": map[string]int{"trakt": 8}}},
+					{"type": "show", "show": map[string]interface{}{"title": q, "ids": map[string]int{"trakt": 9}}},
+				}
+				break
+			}
 			out = []map[string]interface{}{{"type": "show", "show": map[string]interface{}{"title": testShow, "ids": map[string]int{"trakt": 7}}}}
 		case r.URL.Path == "/search/movie":
 			var res []map[string]interface{}
@@ -68,6 +77,9 @@ func (f *fakeTrakt) client(t *testing.T) *api.APIClient {
 				res = append(res, map[string]interface{}{"type": "movie", "movie": map[string]interface{}{"title": m, "ids": map[string]int{"trakt": 90 + i}}})
 			}
 			out = res
+		case r.URL.Path == "/users/tester/watched/shows" && f.ambiguousShow != "":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		case r.URL.Path == "/users/tester/history/shows/7":
 			res := []map[string]interface{}{}
 			for _, h := range f.history {
@@ -361,6 +373,7 @@ func TestSyncHoldsWhenPositionsMayBeMissing(t *testing.T) {
 		name          string
 		incomplete    bool
 		searchErrs    map[string]int
+		ambiguousShow string
 		ptrs          []ptr
 		planned, held string
 		unresolved    []string
@@ -370,7 +383,10 @@ func TestSyncHoldsWhenPositionsMayBeMissing(t *testing.T) {
 			unresolved: []string{"show: " + testShow}},
 		{name: "failed lookup of another title",
 			searchErrs: map[string]int{other: 1}, ptrs: []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
-			planned: "S1E5", held: "S01E03 S01E04"},
+			planned: "S1E5", held: "S01E03 S01E04", unresolved: []string{"show: " + other}},
+		{name: "ambiguous title with a failed history tie-breaker",
+			ambiguousShow: other, ptrs: []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
+			planned: "S1E5", held: "S01E03 S01E04", unresolved: []string{"show: " + other}},
 		{name: "another title without a match",
 			ptrs:    []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
 			planned: "S1E3 S1E4 S1E5"},
@@ -379,7 +395,7 @@ func TestSyncHoldsWhenPositionsMayBeMissing(t *testing.T) {
 			held: "S01E03 S01E04 S01E05 S01E06 S01E07 S01E08"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f := &fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 8, 2: 8}, searchErrs: tt.searchErrs}
+			f := &fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 8, 2: 8}, searchErrs: tt.searchErrs, ambiguousShow: tt.ambiguousShow}
 			rep := planList(t, tt.incomplete, f, nil, nil, tt.ptrs...)
 			if got := plannedEpisodes(rep); got != tt.planned {
 				t.Errorf("planned = %q, want %q", got, tt.planned)
