@@ -108,8 +108,9 @@ jobs:
                   let metadata;
                   try {
                     metadata = JSON.parse(require("fs").readFileSync(0, "utf8"));
-                  } catch {
-                    console.error("::warning::ClawHub metadata response is invalid. Could not verify scan status or source commit.");
+                  } catch (err) {
+                    console.error("::warning::Invalid ClawHub metadata response: " + err.message);
+                    console.log("unknown");
                     process.exit(0);
                   }
                   const {package: p, version: v} = metadata ?? {};
@@ -127,7 +128,11 @@ jobs:
                   }
                   if (!scan) console.error("::warning::ClawHub scan status unavailable.");
                   if (!commit) console.error("::warning::ClawHub source commit unavailable.");
-                  console.log(scan ?? "unknown");
+                  if (scan === "clean" && commit && commit === process.env.GITHUB_SHA) {
+                    console.log("verified");
+                  } else {
+                    console.log(scan === "pending" || scan === "not-run" ? scan : "unknown");
+                  }
                 '); then
                   exit 1
                 fi
@@ -135,19 +140,19 @@ jobs:
                 if [ -n "$METADATA" ]; then printf '%s\n' "$METADATA" >&2; fi
                 echo "::warning::ClawHub metadata unavailable. Could not verify scan status or source commit."
               fi
-              case "$SCAN" in
-                pending|not-run)
-                  echo "ClawHub scan status for $EXPECTED: $SCAN"
-                  if [ "$attempt" -eq 20 ]; then
-                    echo "::warning::ClawHub published $EXPECTED, but its scan status is still $SCAN after 20 attempts."
-                    exit 0
-                  fi
-                  ;;
-                *)
-                  echo "ClawHub published $EXPECTED"
-                  exit 0
-                  ;;
-              esac
+              if [ "$SCAN" = verified ]; then
+                echo "ClawHub published $EXPECTED with a clean scan and matching source commit."
+                exit 0
+              fi
+              echo "ClawHub scan verification for $EXPECTED: $SCAN"
+              if [ "$attempt" -eq 20 ]; then
+                if [ "$SCAN" = unknown ]; then
+                  echo "::warning::ClawHub published $EXPECTED, but could not verify scan status and source commit after 20 attempts."
+                else
+                  echo "::warning::ClawHub published $EXPECTED, but its scan status is still $SCAN after 20 attempts."
+                fi
+                exit 0
+              fi
             fi
             if [ "$STATE" = failed ]; then break; fi
             if [ "$attempt" -lt 20 ]; then sleep 30; fi

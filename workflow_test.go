@@ -42,8 +42,11 @@ func TestClawHubVerify(t *testing.T) {
 		name, state, metadata, message string
 		success                        bool
 	}{
-		{"public without metadata", "published", "", "Could not verify scan status or source commit", true},
-		{"public with empty metadata", "published", "empty", "Could not verify scan status or source commit", true},
+		{"public without metadata", "published", "unavailable", "could not verify scan status and source commit after 20 attempts", true},
+		{"inspect fails before malicious scan", "published", "unavailable-to-malicious", "scan status malicious", false},
+		{"inspect fails before clean scan", "published", "unavailable-to-clean", "ClawHub published 2.3.4", true},
+		{"clean scan without a commit", "published", "missing-commit", "could not verify scan status and source commit after 20 attempts", true},
+		{"public with empty metadata", "published", "empty", "could not verify scan status and source commit after 20 attempts", true},
 		{"public and clean", "published", "clean", "ClawHub published 2.3.4", true},
 		{"pending scan becomes clean", "published", "pending-to-clean", "attempt 2: version=2.3.4 state=published", true},
 		{"pending scan at deadline", "published", "pending", "scan status is still pending after 20 attempts", true},
@@ -69,12 +72,18 @@ clawhub() {
       scan=pending
       if [[ "$attempt" -ge 2 ]]; then scan=clean; fi
     fi
+    if [[ "$scan" == unavailable-to-* && "$attempt" -ge 2 ]]; then
+      scan=${scan#unavailable-to-}
+    fi
     case "$scan" in
       clean|suspicious|malicious|pending|not-run)
         printf '{"version":{"version":"2.3.4","verification":{"scanStatus":"%s","sourceCommit":"synthetic"}}}\n' "$scan"
         return 0 ;;
       wrong)
         echo '{"version":{"version":"2.3.4","verification":{"scanStatus":"clean","sourceCommit":"another"}}}'
+        return 0 ;;
+      missing-commit)
+        echo '{"version":{"version":"2.3.4","verification":{"scanStatus":"clean"}}}'
         return 0 ;;
       empty) return 0 ;;
       *) echo 'synthetic metadata unavailable' >&2; return 1 ;;
@@ -103,8 +112,21 @@ clawhub() {
 			if (err == nil) != tt.success || !strings.Contains(string(out), tt.message) {
 				t.Errorf("Verify error = %v, want success %t and %q in output:\n%s", err, tt.success, tt.message, out)
 			}
-			if tt.metadata == "pending-to-clean" && strings.Contains(string(out), "attempt 3:") {
-				t.Errorf("Verify kept polling after the scan became clean:\n%s", out)
+			switch tt.metadata {
+			case "unavailable", "unavailable-to-clean", "unavailable-to-malicious":
+				if !strings.Contains(string(out), "synthetic metadata unavailable") {
+					t.Errorf("Verify dropped the inspect error:\n%s", out)
+				}
+			}
+			switch tt.metadata {
+			case "pending-to-clean", "unavailable-to-clean", "unavailable-to-malicious":
+				if !strings.Contains(string(out), "attempt 2:") || strings.Contains(string(out), "attempt 3:") {
+					t.Errorf("Verify should finish on attempt 2:\n%s", out)
+				}
+			case "unavailable", "empty", "missing-commit":
+				if !strings.Contains(string(out), "attempt 20:") {
+					t.Errorf("Verify should poll until attempt 20:\n%s", out)
+				}
 			}
 		})
 	}

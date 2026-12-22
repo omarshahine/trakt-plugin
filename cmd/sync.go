@@ -771,8 +771,8 @@ func (r *resolver) lookup(kind, title string, year int) (int, string, bool) {
 	return match.ID, match.Title, true
 }
 
-// ownedIDs returns the Trakt ids the user already has plays for. A failed
-// lookup yields an empty set, which keeps ambiguous titles unresolved.
+// ownedIDs returns the Trakt IDs the user already has plays for and any lookup
+// error. The caller reports failed title lookups and holds inferred writes.
 func (r *resolver) ownedIDs(kind string) ownedTitles {
 	if r.owned == nil {
 		r.owned = map[string]ownedTitles{}
