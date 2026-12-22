@@ -245,7 +245,7 @@ Sources:
 
 | Source | What it reads |
 |--------|---------------|
-| `upnext` | Apple TV app Up Next via tv.apple.com. Covers apps that report to the TV app (Apple TV+, iTunes, Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all your Apple devices. "Next episode" at E*n* confirms E*n*−1, even if E*n* is upcoming, and "Next season" confirms the end of the previous season. Other earlier episodes are only implied (see Catch-up below). If a show disappears from Up Next after its latest episode, the shelf provides no watch to import. |
+| `upnext` | Apple TV app Up Next via tv.apple.com. Covers apps that report to the TV app (Apple TV+, iTunes, Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all your Apple devices. "Next episode" at E*n* confirms E*n*−1, even if E*n* is upcoming, and "Next season" can confirm the end of the previous one. Other earlier episodes are only implied (see Catch-up below). If a show disappears from Up Next after its latest episode, the shelf provides no watch to import. |
 | `netflix` | Viewing Activity for one profile (accounts are shared, so set `profile`) |
 | `hbomax` | Per-episode completion for shows seen in Up Next or HBO Max's Continue Watching; verifies the session is on `profile` |
 | `paramount` | Keep Watching row; an episode at or past `min_progress` percent counts as watched; verifies the session is on `profile` |
@@ -257,14 +257,20 @@ Safety rules, in order: titles on `deny` are dropped; items older than `since` a
 - episodes below the highest logged one (you may have skipped them)
 - a season with no logged episode, and any season earlier than one you have logged (a rewatch)
 - a run of more than 10 episodes
-- a show with two different positions in Up Next
-- a run Trakt does not list as aired, or a position Trakt does not list, which means the service numbers the show differently
+- a show with two different positions in Up Next, even under two titles that `overrides` maps to one Trakt show
+- a run with an episode that had not aired at the position's time
+- a position Trakt does not list, or lists with a clearly different episode title, which means the service numbers the show differently (a missing or generic title such as "Episode 5" is ignored)
 
 Specials (season 0) are never inferred.
 
-**Finished seasons.** "Next season" at S*n*+1 E1 confirms the last episode of season *n*, looked up in Trakt, and the catch-up rule covers the episodes before it. Seasons the position jumped over are not claimed. If Trakt does not list both seasons, or the last listed episode has not aired, the season is reported under `unresolved` and nothing is guessed.
+**Finished seasons.** "Next season" at S*n*+1 E1 means you finished season *n*. Services can split one Trakt season in two, so sync first compares the episode title at the position with Trakt's title for S*n*+1 E1:
 
-**Dates.** All episodes implied by one position share its time, because the real times are unknown. The last one gets that time and each earlier one is a second earlier, so your history sorts in episode order and the plays stay on the reported day.
+- Same title: the last episode of season *n* is confirmed, and the catch-up rule covers the episodes before it.
+- Missing, generic or different title: the last episode is added only if the one before it is already in your history. Otherwise everything the position implies is held.
+
+An episode that had not aired at the position's time is held. Seasons the position jumped over are not claimed. If Trakt does not list both seasons, or the last listed episode has not aired yet, the season is reported under `unresolved` and nothing is guessed.
+
+**Dates.** All episodes implied by one position share its time, because the real times are unknown. The last one gets that time and each earlier one is a second earlier, so your history sorts in episode order. If that would move an episode to the previous local day, outside `since` or before it aired, the whole run gets the same time.
 
 **Finding new holds.** With `--json`, every `pending_review` entry has `hold_keys`: `show:<trakt id>:s<season>` for each held season, or `movie:<trakt id>`. The CLI keeps no state. Save the keys after you act on them, and any key you have not saved is a new hold. More episodes held in the same season keep the same key.
 

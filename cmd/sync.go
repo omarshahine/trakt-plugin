@@ -40,7 +40,8 @@ Up Next only gives a position per show, so earlier episodes are implied. They
 are added automatically only as a short catch-up: an unbroken run in one
 season, from the episode after the highest one in your history up to the
 position. Episodes below that highest one, seasons you have not logged, runs
-of more than 10 episodes, and shows with conflicting positions are held.
+of more than 10 episodes, episodes that had not aired by then, and shows with
+conflicting positions or different episode titles in Trakt are held.
 
 With --json, each pending_review entry has hold_keys. Keep the keys between
 runs: a key you have not seen before is a new hold. Use --dry-run to preview.`,
@@ -72,7 +73,11 @@ type syncPlanned struct {
 	Inferred  bool   `json:"inferred,omitempty"`
 	// NeedsReview: evidence too weak to write without approval.
 	NeedsReview bool `json:"needs_review,omitempty"`
-	runEnd      int  // see sources.Watch.RunEnd
+
+	at        time.Time // the source's time; WatchedAt may be spaced from it
+	runEnd    int       // see sources.Watch.RunEnd
+	seasonEnd bool      // implied by a finished season
+	aired     time.Time // first aired, set for episodes of a catch-up run
 }
 
 type syncPending struct {
@@ -233,18 +238,6 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 		kept = append(kept, w)
 	}
 
-	positions := map[string]map[seasonEp]bool{}
-	for _, p := range pointers {
-		if since > 0 && !p.When.IsZero() && now.Sub(p.When) > since {
-			continue
-		}
-		t := sources.Normalize(p.ShowTitle)
-		if positions[t] == nil {
-			positions[t] = map[seasonEp]bool{}
-		}
-		positions[t][seasonEp{p.Season, p.Episode}] = true
-	}
-
 	res := newResolver(client, cfg)
 	defer res.save()
 
@@ -252,8 +245,22 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 	episodes := map[epKey]syncPlanned{}
 	movies := map[int]syncPlanned{}
 	showTitles := map[int]string{}
-	showPositions := map[int]map[seasonEp]bool{}
 	unresolved := map[string]bool{}
+
+	// Resolve every current position to a show first: two titles can be the
+	// same Trakt show, and a position that implies no watch still conflicts.
+	positions := map[int]map[seasonEp]*position{}
+	for _, p := range pointers {
+		if p.When.IsZero() {
+			p.When = now
+		}
+		if cfg.Denied(p.ShowTitle) || (since > 0 && now.Sub(p.When) > since) {
+			continue
+		}
+		if id, _, ok := res.show(p.ShowTitle, 0); ok {
+			addPosition(positions, id, p)
+		}
+	}
 
 	for _, w := range kept {
 		switch w.Kind {
@@ -273,14 +280,6 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 				unresolved["show: "+w.ShowTitle] = true
 				continue
 			}
-			if w.Source == "upnext" {
-				if showPositions[id] == nil {
-					showPositions[id] = map[seasonEp]bool{}
-				}
-				for pos := range positions[sources.Normalize(w.ShowTitle)] {
-					showPositions[id][pos] = true
-				}
-			}
 			var found []sources.Watch
 			switch {
 			case w.SeasonEnd:
@@ -289,11 +288,16 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 					unresolved[fmt.Sprintf("season: %s S%d finished, but its last episode is unknown", w.ShowTitle, w.Season)] = true
 					continue
 				}
+				// The finale is confirmed only if the service numbers the
+				// show as Trakt does and it had aired by then.
 				last := eps[len(eps)-1]
+				next := seasonEp{w.Season + 1, 1}
+				proven := positions[id][next].titleCheck(res.seasons(id), next) == titleMatches &&
+					airedBy(res.seasons(id), seasonEp{w.Season, last}, w.WatchedAt)
 				for _, ep := range eps {
 					e := w
 					e.Episode, e.RunEnd = ep, last
-					e.Inferred, e.NeedsReview = ep != last, ep != last
+					e.Inferred, e.NeedsReview = ep != last, ep != last || !proven
 					found = append(found, e)
 				}
 			case w.Episode == 0:
@@ -310,7 +314,8 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 			for _, w := range found {
 				k := epKey{id, w.Season, w.Episode}
 				p := syncPlanned{Kind: "episode", Title: title, TraktID: id, Season: w.Season, Episode: w.Episode,
-					WatchedAt: runTime(w).UTC().Format(time.RFC3339), Source: w.Source, Inferred: w.Inferred, NeedsReview: w.NeedsReview, runEnd: w.RunEnd}
+					WatchedAt: w.WatchedAt.UTC().Format(time.RFC3339), Source: w.Source, Inferred: w.Inferred, NeedsReview: w.NeedsReview,
+					at: w.WatchedAt, runEnd: w.RunEnd, seasonEnd: w.SeasonEnd}
 				// Prefer stronger evidence (confirmed over needs-review, direct over
 				// inferred), then the earliest time.
 				if prev, dup := episodes[k]; !dup || evidenceRank(p) > evidenceRank(prev) || (evidenceRank(p) == evidenceRank(prev) && p.WatchedAt < prev.WatchedAt) {
@@ -350,9 +355,12 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 		// skipped episode is never written automatically.
 		if !cfg.Allowed(showTitles[id]) {
 			var auto, weak []syncPlanned
-			run := catchUpRun(fresh, watched, showPositions[id], func() []api.SeasonEpisodes { return res.seasons(id) }, now)
+			run := catchUpRun(fresh, watched, positions[id], func() []api.SeasonEpisodes { return res.seasons(id) })
 			for _, p := range fresh {
-				if run[seasonEp{p.Season, p.Episode}] {
+				if aired, ok := run[seasonEp{p.Season, p.Episode}]; ok {
+					p.NeedsReview, p.aired = false, aired
+				}
+				if finaleFollowsHistory(p, watched, res.seasons) {
 					p.NeedsReview = false
 				}
 				if p.NeedsReview {
@@ -370,6 +378,7 @@ func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watch
 			rep.Capped = append(rep.Capped, fmt.Sprintf("%s (%d episodes; raise --max-new-show-episodes to import)", showTitles[id], len(fresh)))
 			continue
 		}
+		spaceRuns(fresh, since, now)
 		rep.Planned = append(rep.Planned, fresh...)
 	}
 	if len(movies) > 0 {

@@ -31,7 +31,14 @@ type fakeTrakt struct {
 	unaired   map[int]int
 	seasonErr bool
 	movies    []string
+	// titles and aired override an episode's title and air date.
+	titles map[seasonEp]string
+	aired  map[seasonEp]string
 }
+
+// epTitle is the title both services give an episode unless a test says
+// otherwise.
+func epTitle(season, episode int) string { return fmt.Sprintf("Lamp %d of Pier %d", episode, season) }
 
 func (f *fakeTrakt) client(t *testing.T) *api.APIClient {
 	t.Helper()
@@ -71,7 +78,13 @@ func (f *fakeTrakt) client(t *testing.T) *api.APIClient {
 			for n, count := range f.seasons {
 				var eps []map[string]interface{}
 				for e := 1; e <= count; e++ {
-					ep := map[string]interface{}{"number": e, "first_aired": testAired}
+					ep := map[string]interface{}{"number": e, "first_aired": testAired, "title": epTitle(n, e)}
+					if title, ok := f.titles[seasonEp{n, e}]; ok {
+						ep["title"] = title
+					}
+					if aired, ok := f.aired[seasonEp{n, e}]; ok {
+						ep["first_aired"] = aired
+					}
 					if e > count-f.unaired[n] {
 						ep["first_aired"] = nil
 					}
@@ -95,6 +108,8 @@ type ptr struct {
 	context         string
 	season, episode int
 	when            time.Time // zero: testWhen
+	title           string    // "": same as Trakt; "-": none
+	show            string    // "": testShow
 }
 
 // plan runs Up Next pointers through the real parser and planner.
@@ -106,7 +121,17 @@ func plan(t *testing.T, f *fakeTrakt, cfg *sources.Config, extra []sources.Watch
 		if when.IsZero() {
 			when = testWhen
 		}
-		items = append(items, map[string]interface{}{"type": "Episode", "showTitle": testShow, "seasonNumber": p.season,
+		show, title := p.show, p.title
+		if show == "" {
+			show = testShow
+		}
+		switch title {
+		case "":
+			title = epTitle(p.season, p.episode)
+		case "-":
+			title = ""
+		}
+		items = append(items, map[string]interface{}{"type": "Episode", "showTitle": show, "seasonNumber": p.season, "title": title,
 			"episodeNumber": p.episode, "context": p.context, "timestamp": when.UnixMilli()})
 	}
 	body, err := json.Marshal(map[string]interface{}{"data": map[string]interface{}{"shelf": map[string]interface{}{"items": items}}})
@@ -158,6 +183,8 @@ func eps(s, from, to int) []seasonEp {
 func TestSyncCatchUp(t *testing.T) {
 	two := map[int]int{0: 5, 1: 12, 2: 12}
 	old := testNow.Add(-40 * 24 * time.Hour)
+	late := "2026-05-19T21:00:00Z" // after testWhen, before testNow
+	alias := &sources.Config{Overrides: map[string]int{"Harbour Lights": 7}}
 	for _, tt := range []struct {
 		name          string
 		trakt         fakeTrakt
@@ -245,6 +272,43 @@ func TestSyncCatchUp(t *testing.T) {
 			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
 			extra: []sources.Watch{{Kind: sources.KindEpisode, Source: "hbomax", ShowTitle: testShow, Season: 1, Episode: 4, WatchedAt: testWhen}},
 			ptrs:  []ptr{{context: "Continue", season: 1, episode: 6}}, planned: "S1E3 S1E4 S1E5"},
+		{name: "not aired at the pointer time, aired by the sync",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two, aired: map[seasonEp]string{{1, 3}: late, {1, 4}: late, {1, 5}: late}},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 6}}, held: "S01E03 S01E04 S01E05"},
+		{name: "one episode of the run not aired at the pointer time",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two, aired: map[seasonEp]string{{1, 4}: late}},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 6}}, held: "S01E03 S01E04 S01E05"},
+		{name: "conflict through an override, second position implies no watch",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two}, cfg: alias,
+			ptrs: []ptr{{context: "Continue", season: 1, episode: 6}, {context: "Continue", season: 1, episode: 1, show: "Harbour Lights"}}, held: "S01E03 S01E04 S01E05"},
+		{name: "conflict through an override, both imply watches",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two}, cfg: alias,
+			ptrs: []ptr{{context: "Continue", season: 1, episode: 6}, {context: "Continue", season: 1, episode: 4, show: "Harbour Lights"}}, held: "S01E03 S01E04 S01E05"},
+		{name: "same position through an override agrees",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two}, cfg: alias,
+			ptrs: []ptr{{context: "Continue", season: 1, episode: 5}, {context: "Continue", season: 1, episode: 5, show: "Harbour Lights"}}, planned: "S1E3 S1E4"},
+		{name: "a denied title's position does not conflict",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			cfg:   &sources.Config{Overrides: alias.Overrides, Deny: []string{"Harbour Lights"}},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 5}, {context: "Continue", season: 1, episode: 1, show: "Harbour Lights"}}, planned: "S1E3 S1E4"},
+		{name: "different episode title holds the run",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 5, title: "Fog Signal"}}, held: "S01E03 S01E04"},
+		{name: "different episode title keeps the confirmed watch",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "NextEpisode", season: 1, episode: 5, title: "Fog Signal"}}, planned: "S1E4", held: "S01E03"},
+		{name: "one of two titles for a position differs",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 5}, {context: "Continue", season: 1, episode: 5, title: "Fog Signal"}}, held: "S01E03 S01E04"},
+		{name: "missing episode title changes nothing",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 5, title: "-"}}, planned: "S1E3 S1E4"},
+		{name: "generic episode title changes nothing",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 5, title: "Episode 5"}}, planned: "S1E3 S1E4"},
+		{name: "show title in the episode field changes nothing",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: two},
+			ptrs:  []ptr{{context: "Continue", season: 1, episode: 5, title: testShow}}, planned: "S1E3 S1E4"},
 		{name: "movies are held",
 			trakt: fakeTrakt{movies: []string{"Paper Comets"}},
 			extra: []sources.Watch{{Kind: sources.KindMovie, Source: "netflix", MovieTitle: "Paper Comets", WatchedAt: testWhen}}},
@@ -268,7 +332,13 @@ func TestSyncCatchUp(t *testing.T) {
 }
 
 func TestSyncFinishedSeason(t *testing.T) {
+	late := "2026-05-19T21:00:00Z" // after testWhen, before testNow
 	next := func(season int) []ptr { return []ptr{{context: "NextSeason", season: season, episode: 1}} }
+	titled := func(title string) []ptr { return []ptr{{context: "NextSeason", season: 2, episode: 1, title: title}} }
+	// The service splits Trakt's 12-episode season 1 into two of 6, and Trakt
+	// has a real season 2 as well. The viewer finished E6.
+	split := map[int]int{1: 12, 2: 8}
+	secondHalf := "S01E07 S01E08 S01E09 S01E10 S01E11 S01E12"
 	unknown := func(season int) []string {
 		return []string{fmt.Sprintf("season: %s S%d finished, but its last episode is unknown", testShow, season)}
 	}
@@ -296,6 +366,22 @@ func TestSyncFinishedSeason(t *testing.T) {
 			trakt: fakeTrakt{history: eps(0, 1, 1), seasons: map[int]int{0: 2, 1: 4}}, ptrs: next(1)},
 		{name: "not at the first episode",
 			trakt: fakeTrakt{history: eps(1, 1, 1), seasons: map[int]int{1: 4, 2: 4}}, ptrs: []ptr{{context: "NextSeason", season: 2, episode: 3}}},
+		{name: "split season with a different title",
+			trakt: fakeTrakt{history: eps(1, 1, 6), seasons: split}, ptrs: titled(epTitle(1, 7)), held: secondHalf},
+		{name: "split season with a generic title",
+			trakt: fakeTrakt{history: eps(1, 1, 6), seasons: split}, ptrs: titled("Episode 1"), held: secondHalf},
+		{name: "split season with a generic title in both",
+			trakt: fakeTrakt{history: eps(1, 1, 6), seasons: split, titles: map[seasonEp]string{{2, 1}: "Episode 1"}}, ptrs: titled("Episode 1"), held: secondHalf},
+		{name: "split season with no title",
+			trakt: fakeTrakt{history: eps(1, 1, 6), seasons: split}, ptrs: titled("-"), held: secondHalf},
+		{name: "unproven finale right after the logged episodes is added",
+			trakt: fakeTrakt{history: eps(1, 1, 7), seasons: map[int]int{1: 8, 2: 8}}, ptrs: titled("Episode 1"), planned: "S1E8"},
+		{name: "unproven finale is added past older gaps",
+			trakt: fakeTrakt{history: []seasonEp{{1, 1}, {1, 3}}, seasons: map[int]int{1: 4, 2: 8}}, ptrs: titled("Fog Signal"), planned: "S1E4", held: "S01E02"},
+		{name: "season not aired at the pointer time is held",
+			trakt: fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 4, 2: 8}, aired: map[seasonEp]string{{1, 3}: late, {1, 4}: late}}, ptrs: next(2), held: "S01E03 S01E04"},
+		{name: "finale not aired at the pointer time is held after logged episodes",
+			trakt: fakeTrakt{history: eps(1, 1, 3), seasons: map[int]int{1: 4, 2: 8}, aired: map[seasonEp]string{{1, 4}: late}}, ptrs: next(2), held: "S01E04"},
 		{name: "season data unreadable",
 			trakt: fakeTrakt{history: eps(1, 1, 5), seasonErr: true}, ptrs: next(2), unresolved: unknown(1)},
 		{name: "finished season not in Trakt",
@@ -348,6 +434,73 @@ func TestSyncRunDates(t *testing.T) {
 				t.Errorf("watched_at = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestSyncRunDateLimits(t *testing.T) {
+	zone := time.FixedZone("test", -7*3600)
+	saved := time.Local
+	time.Local = zone
+	defer func() { time.Local = saved }()
+	limit := testNow.Add(-30 * 24 * time.Hour)
+	for _, tt := range []struct {
+		name   string
+		when   time.Time
+		aired  string // of E3
+		spaced bool
+	}{
+		{"local midnight", time.Date(2026, 5, 18, 0, 0, 0, 0, zone), "", false},
+		{"a second after local midnight", time.Date(2026, 5, 18, 0, 0, 1, 0, zone), "", false},
+		{"just enough room after local midnight", time.Date(2026, 5, 18, 0, 0, 2, 0, zone), "", true},
+		{"UTC midnight is not a limit", time.Date(2026, 5, 18, 0, 0, 0, 0, time.UTC), "", true},
+		{"oldest time in the window", limit, "", false},
+		{"just enough room in the window", limit.Add(2 * time.Second), "", true},
+		{"aired a second before", testWhen, testWhen.Add(-time.Second).Format(time.RFC3339), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeTrakt{history: eps(1, 1, 2), seasons: map[int]int{1: 8}}
+			if tt.aired != "" {
+				f.aired = map[seasonEp]string{{1, 3}: tt.aired}
+			}
+			rep := plan(t, f, nil, nil, ptr{context: "Continue", season: 1, episode: 6, when: tt.when})
+			var got, want []string
+			for i, p := range rep.Planned {
+				got = append(got, p.WatchedAt)
+				at := tt.when
+				if tt.spaced {
+					at = at.Add(-time.Duration(2-i) * time.Second)
+				}
+				want = append(want, at.UTC().Format(time.RFC3339))
+			}
+			if len(got) != 3 || !reflect.DeepEqual(got, want) {
+				t.Errorf("watched_at = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestCompareTitles(t *testing.T) {
+	for _, tt := range []struct {
+		service, trakt string
+		want           titleAgreement
+	}{
+		{"The Low Tide", "Low Tide!", titleMatches},
+		{"Fog & Salt", "Fog and Salt", titleMatches},
+		{"Fog Signal", "Low Tide", titleDiffers},
+		{"Low Tide", "Low Tide, Part 1", titleUnknown},
+		{"", "Low Tide", titleUnknown},
+		{"Low Tide", "", titleUnknown},
+		{"Episode 1", "Episode 1", titleUnknown},
+		{"Low Tide", "Episode 1", titleUnknown},
+		{"Chapter Two", "Low Tide", titleUnknown},
+		{"S2 E1", "Low Tide", titleUnknown},
+		{"Season 2 Episode 1", "Low Tide", titleUnknown},
+		{"TBA", "Low Tide", titleUnknown},
+		{"One Lantern", "Low Tide", titleDiffers},
+	} {
+		if got := compareTitles(tt.service, tt.trakt); got != tt.want {
+			t.Errorf("compareTitles(%q, %q) = %v, want %v", tt.service, tt.trakt, got, tt.want)
+		}
 	}
 }
 

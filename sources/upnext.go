@@ -16,7 +16,8 @@ import (
 //
 // Each entry is a pointer. Two contexts prove something: "NextEpisode" at
 // SxEy means the viewer finished SxE(y-1), and "NextSeason" at S(x+1)E1 means
-// they finished season x. Both are reported as confirmed watches. Earlier
+// they finished season x. Both are reported as confirmed watches; the caller
+// checks a finished season against Trakt, which may number it differently. Earlier
 // episodes, and everything before a "Continue" pointer, are only implied (the
 // viewer may have skipped ahead, or someone else may share the Apple ID), so
 // they are reported with NeedsReview set; the caller decides whether Trakt
@@ -36,7 +37,9 @@ type UpNext struct {
 type Pointer struct {
 	ShowTitle       string
 	Season, Episode int
-	When            time.Time
+	// EpisodeTitle is the title the service gives that episode, if any.
+	EpisodeTitle string
+	When         time.Time
 }
 
 func (u *UpNext) Name() string { return "upnext" }
@@ -216,7 +219,7 @@ func UpNextPointers(items []upNextItem) []Pointer {
 	var out []Pointer
 	for _, it := range items {
 		if it.positional() {
-			out = append(out, Pointer{ShowTitle: it.ShowTitle, Season: it.SeasonNumber, Episode: it.EpisodeNumber, When: it.When()})
+			out = append(out, Pointer{ShowTitle: it.ShowTitle, Season: it.SeasonNumber, Episode: it.EpisodeNumber, EpisodeTitle: it.Title, When: it.When()})
 		}
 	}
 	return out
