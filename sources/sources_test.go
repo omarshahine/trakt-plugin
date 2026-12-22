@@ -525,6 +525,10 @@ func TestUpNextReportsUnreadPages(t *testing.T) {
 	}
 }
 
+// endPage is how tv.apple.com ends the list when the page before it still had
+// a token: the Up Next shelf with its metadata, but no items key and no token.
+const endPage = `{"data":{"shelf":{"id":"uts.col.UpNext","displayType":"synthetic","header":{"title":"synthetic"},"metrics":{},"url":"https://example.invalid/"}}}`
+
 func TestUpNextPageWithoutItems(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -535,6 +539,9 @@ func TestUpNextPageWithoutItems(t *testing.T) {
 		{"normal last page", []string{shelfPage(1, "more"), shelfPage(2, "")}, 2, false},
 		{"empty last page", []string{shelfPage(1, "more"), `{"data":{"shelf":{"items":[]}}}`}, 1, false},
 		{"empty Up Next", []string{`{"data":{"shelf":{"items":[]}}}`}, 0, false},
+		{"last page without an item list", []string{shelfPage(1, "more"), shelfPage(2, "more"), endPage}, 2, false},
+		{"later page for another shelf", []string{shelfPage(1, "more"), `{"data":{"shelf":{"id":"uts.col.Other"}}}`}, 1, true},
+		{"middle page without an item list", []string{shelfPage(1, "more"), `{"data":{"shelf":{"id":"uts.col.UpNext","nextToken":"more"}}}`}, 1, true},
 		{"later page without a shelf", []string{shelfPage(1, "more"), `{"data":{}}`}, 1, true},
 		{"later page without data", []string{shelfPage(1, "more"), `{}`}, 1, true},
 		{"later page without items", []string{shelfPage(1, "more"), `{"data":{"shelf":{}}}`}, 1, true},
