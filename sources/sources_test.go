@@ -1,8 +1,11 @@
 package sources
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -426,5 +429,126 @@ func TestHBOPagingCapReportsIncomplete(t *testing.T) {
 func TestParamountProfileRejectsFailedLookup(t *testing.T) {
 	if _, err := ParseParamountActiveProfile([]byte(`{"success":false,"activeProfile":{"name":"Alex"}}`)); err == nil {
 		t.Error("success:false must not verify a profile")
+	}
+}
+
+func TestUpNextNextSeason(t *testing.T) {
+	item := func(context string, season, episode int) upNextItem {
+		return upNextItem{Type: "Episode", ShowTitle: "Paper Comets", SeasonNumber: season, EpisodeNumber: episode, Context: context}
+	}
+	for _, tt := range []struct {
+		name     string
+		item     upNextItem
+		season   int // finished season, 0 for none
+		pointers int
+	}{
+		{"next season", item("NextSeason", 3, 1), 2, 1},
+		{"first season", item("NextSeason", 1, 1), 0, 1},
+		{"mid-season", item("NextSeason", 3, 2), 0, 1},
+		{"specials", item("Continue", 0, 4), 0, 1},
+		{"unknown context", item("JustAdded", 3, 1), 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			items := []upNextItem{tt.item}
+			if got := UpNextPointers(items); len(got) != tt.pointers {
+				t.Errorf("pointers = %+v", got)
+			}
+			got := InferUpNext(items)
+			if tt.season == 0 {
+				if len(got) != 0 {
+					t.Errorf("want nothing, got %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 || !got[0].SeasonEnd || got[0].Season != tt.season || got[0].Episode != 0 || got[0].NeedsReview || got[0].Inferred {
+				t.Errorf("got %+v", got)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// fetchShelf runs UpNext.Fetch against fake pages, numbered from 1, and
+// returns how many it read.
+func fetchShelf(t *testing.T, page func(n int) string) (*UpNext, []Watch, int, error) {
+	t.Helper()
+	orig := httpClient.Transport
+	t.Cleanup(func() { httpClient.Transport = orig })
+	read := 0
+	httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `"eyJsynthetic0.eyJsynthetic0.synthetic00"`
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/configurations"):
+			body = `{"data":{"userProps":{"activeUser":{}}}}`
+		case strings.HasSuffix(r.URL.Path, "/uts.col.UpNext"):
+			read++
+			body = page(read)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	u := &UpNext{Cookies: func(context.Context, string) (Cookies, error) { return Cookies{"media-user-token": "synthetic"}, nil }}
+	got, err := u.Fetch(context.Background())
+	return u, got, read, err
+}
+
+func shelfPage(n int, next string) string {
+	return fmt.Sprintf(`{"data":{"shelf":{"nextToken":%q,"items":[{"type":"Episode","showTitle":"Show %d","seasonNumber":1,"episodeNumber":2,"context":"NextEpisode"}]}}}`, next, n)
+}
+
+func TestUpNextReportsUnreadPages(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		pages int
+		fails bool
+	}{
+		{"last allowed page", maxShelfPages, false},
+		{"one page too many", maxShelfPages + 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			u, got, read, err := fetchShelf(t, func(n int) string {
+				if n < tt.pages {
+					return shelfPage(n, "more")
+				}
+				return shelfPage(n, "")
+			})
+			if (err != nil) != tt.fails {
+				t.Errorf("err = %v, want failure %v", err, tt.fails)
+			}
+			// What was read is still returned, so confirmed watches sync.
+			if read != maxShelfPages || len(got) != maxShelfPages || len(u.Pointers) != maxShelfPages {
+				t.Errorf("read %d pages, %d watches, %d pointers", read, len(got), len(u.Pointers))
+			}
+		})
+	}
+}
+
+func TestUpNextPageWithoutItems(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		pages   []string
+		watches int
+		fails   bool
+	}{
+		{"normal last page", []string{shelfPage(1, "more"), shelfPage(2, "")}, 2, false},
+		{"empty last page", []string{shelfPage(1, "more"), `{"data":{"shelf":{"items":[]}}}`}, 1, false},
+		{"empty Up Next", []string{`{"data":{"shelf":{"items":[]}}}`}, 0, false},
+		{"later page without a shelf", []string{shelfPage(1, "more"), `{"data":{}}`}, 1, true},
+		{"later page without data", []string{shelfPage(1, "more"), `{}`}, 1, true},
+		{"later page without items", []string{shelfPage(1, "more"), `{"data":{"shelf":{}}}`}, 1, true},
+		{"later page without items but with a token", []string{shelfPage(1, "more"), `{"data":{"shelf":{"nextToken":"more"}}}`}, 1, true},
+		{"first page without items but with a token", []string{`{"data":{"shelf":{"nextToken":"more"}}}`}, 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, got, read, err := fetchShelf(t, func(n int) string { return tt.pages[n-1] })
+			if (err != nil) != tt.fails {
+				t.Errorf("err = %v, want failure %v", err, tt.fails)
+			}
+			if read != len(tt.pages) || len(got) != tt.watches {
+				t.Errorf("read %d pages, %d watches, want %d and %d", read, len(got), len(tt.pages), tt.watches)
+			}
+		})
 	}
 }

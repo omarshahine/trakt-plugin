@@ -245,12 +245,45 @@ Sources:
 
 | Source | What it reads |
 |--------|---------------|
-| `upnext` | Apple TV app Up Next via tv.apple.com. Covers apps that report to the TV app (Apple TV+, iTunes, Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all your Apple devices. "Next episode" at E*n* confirms E*n*−1, even if E*n* is upcoming. Other earlier episodes are only implied and go to review. If a show disappears from Up Next after its latest episode, the shelf provides no watch to import. |
+| `upnext` | Apple TV app Up Next via tv.apple.com. Covers apps that report to the TV app (Apple TV+, iTunes, Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all your Apple devices. "Next episode" at E*n* confirms E*n*−1, even if E*n* is upcoming, and "Next season" can confirm the end of the previous one. Other earlier episodes are only implied (see Catch-up below). If a show disappears from Up Next after its latest episode, the shelf provides no watch to import. |
 | `netflix` | Viewing Activity for one profile (accounts are shared, so set `profile`) |
 | `hbomax` | Per-episode completion for shows seen in Up Next or HBO Max's Continue Watching; verifies the session is on `profile` |
 | `paramount` | Keep Watching row; an episode at or past `min_progress` percent counts as watched; verifies the session is on `profile` |
 
-Safety rules, in order: titles on `deny` are dropped; items older than `since` are dropped; items already in your history are skipped. Confirmed watches of shows you already have plays for sync automatically. **Any other show, every movie, and any episode that is only implied (for example skipped-over episodes before an Up Next pointer) is held for review** (listed as "Needs your review", nothing written) until you `approve` it, so someone else using your account never lands in your history.
+Safety rules, in order: titles on `deny` are dropped; items older than `since` are dropped; items already in your history are skipped. Confirmed watches of shows you already have plays for sync automatically. **Any other show, every movie, and any implied episode outside the catch-up rule below is held for review** (listed as "Needs your review", nothing written) until you `approve` it, so someone else using your account never lands in your history.
+
+**Catch-up.** Up Next gives one position per show, so the episodes before it are only implied. For a show already in your history, they are added without approval when they form an unbroken run in one season: from the episode after the highest one you have logged in that season, up to the one before the position. With E2 logged and "Continue" at E6, sync adds E3 to E5, never E6. These stay held:
+
+- episodes below the highest logged one (you may have skipped them)
+- a season with no logged episode, and any season earlier than one you have logged (a rewatch)
+- a run of more than 10 episodes
+- a show with two different positions in Up Next, specials included, even under two titles that `overrides` maps to one Trakt show
+- a run with an episode that had not aired at the position's time
+- a position Trakt does not list, or lists with a clearly different episode title, which means the service numbers the show differently
+- every run, when Up Next could not be read completely or a Trakt title lookup failed, because a second position could be missing
+
+A missing or generic title ("Episode 5") neither proves nor contradicts anything, and neither does a matching title that the show uses more than once. Specials (season 0) are never inferred.
+
+**Finished seasons.** "Next season" at S*n*+1 E1 means you finished season *n*, but services can split one Trakt season in two. So sync compares episode titles first. Two different positions, or an implied episode that had not aired at the position's time, hold the last episode too. Otherwise:
+
+- Same title at the position as Trakt's S*n*+1 E1: sync adds the last episode of season *n*, and the catch-up rule covers the ones before it.
+- Missing or generic title, or the same title when the show repeats it: sync adds only the last episode, and only if the one before it is already in your history.
+- Different title: everything is held.
+
+Seasons the position jumped over are not claimed. If Trakt does not list both seasons, or the last listed episode has not aired yet, the season is reported under `unresolved` and nothing is guessed.
+
+**Before you approve.** Approving a show adds everything its position implies, now and in later runs. If the service splits one Trakt season in two, that includes the half you have not watched. Leave such a show unapproved and log the episodes by hand on trakt.tv. (`trakt-cli history add` is no help here: it adds every aired episode of a show.)
+
+**Dates.** All episodes implied by one position share its time, because the real times are unknown. The last one gets that time and each earlier one is a second earlier, so your history sorts in episode order. If that would move an episode to the previous local day, outside `since` or before its air date, the whole run gets the position's time. For an approved show that time can itself be before an air date; it is used as is.
+
+**Finding new holds.** With `--json`, every `pending_review` entry has `hold_keys`: `show:<trakt id>:s<season>` for each held season, or `movie:<trakt id>`. The CLI keeps no state. Save the keys after you act on them, and any key you have not saved is a new hold. More episodes held in the same season keep the same key.
+
+```bash
+trakt-cli sync --json > sync.json; status=$?
+jq -r '.pending_review[].hold_keys[]' sync.json | sort -u
+```
+
+Always add new keys to the saved ones, and never replace the saved set: a run can leave out holds, for example after a temporary error.
 
 Config (`~/.config/trakt-cli/sync.yaml`, or `TRAKT_SYNC_CONFIG`):
 

@@ -46,10 +46,17 @@ type Watch struct {
 	// Inferred marks episodes implied by a "next episode" pointer rather
 	// than reported directly.
 	Inferred bool `json:"inferred,omitempty"`
-	// NeedsReview means the evidence is too weak to write automatically,
-	// even for a show already in history; it goes to pending_review unless
-	// the title is approved.
+	// NeedsReview means the evidence is too weak to write on its own, even
+	// for a show already in history; it goes to pending_review unless the
+	// title is approved or history shows a contiguous catch-up.
 	NeedsReview bool `json:"needs_review,omitempty"`
+
+	// SeasonEnd means the viewer finished Season but the service does not
+	// say how many episodes it has; the caller resolves the last episode.
+	SeasonEnd bool `json:"season_end,omitempty"`
+	// RunEnd is the last episode implied by the Up Next pointer this watch
+	// came from. 0 for watches a service reported directly.
+	RunEnd int `json:"-"`
 }
 
 // Title is the show title for episodes and the movie title for movies.

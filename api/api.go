@@ -775,7 +775,9 @@ type SeasonEpisodes struct {
 	Episodes []struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
-		Ids    struct {
+		// FirstAired is null for episodes that have not aired yet.
+		FirstAired *time.Time `json:"first_aired"`
+		Ids        struct {
 			Trakt int `json:"trakt"`
 		} `json:"ids"`
 	} `json:"episodes"`

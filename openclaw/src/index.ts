@@ -35,7 +35,7 @@ const SYNC_TOOL: ToolDef = {
 	name: 'trakt_sync',
 	command: 'sync',
 	description:
-		'Import watched items from streaming services (Apple TV Up Next, Netflix, HBO Max, Paramount+) into Trakt history, using the sync config at ~/.config/trakt-cli/sync.yaml. Skips denied titles, items older than the configured window, and anything already in history. Shows not yet in history and all movies are returned in pending_review and NOT written; ask the user before approving any. Use dry_run first to preview.',
+		'Import watched items from streaming services (Apple TV Up Next, Netflix, HBO Max, Paramount+) into Trakt history, using the sync config at ~/.config/trakt-cli/sync.yaml. Skips denied titles, items older than the configured window, and anything already in history. Adds a short unbroken run of episodes up to the Up Next position for shows already in history. Shows not yet in history, all movies, and other implied episodes are returned in pending_review and NOT written; hold_keys identify each hold across runs. Ask the user before approving any. Use dry_run first to preview.',
 	parameters: Type.Object({
 		dry_run: Type.Optional(
 			Type.Boolean({ description: 'Preview what would be added without writing (default false)' })
