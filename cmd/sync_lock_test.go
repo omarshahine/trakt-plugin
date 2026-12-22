@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/omarshahine/trakt-plugin/api"
 	"github.com/omarshahine/trakt-plugin/sources"
+	"github.com/spf13/cobra"
 )
 
 func TestSyncHistoryLock(t *testing.T) {
@@ -31,13 +33,27 @@ func TestSyncHistoryLock(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CACHE_HOME", home)
 	t.Setenv("LocalAppData", home)
-	var reads, writes atomic.Int32
+	configPath := filepath.Join(home, "sync.yaml")
+	config := "enabled: true\ncookie_command: unused\nsources:\n  upnext: {enabled: true}\n"
+	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TRAKT_SYNC_CONFIG", configPath)
+	var fetches, reads, writes atomic.Int32
+	fetching, finishFetch := make(chan struct{}), make(chan struct{})
+	releaseFetch := sync.OnceFunc(func() { close(finishFetch) })
 	reading, writing := make(chan struct{}), make(chan struct{})
 	finishRead, finishWrite := make(chan struct{}), make(chan struct{})
 	releaseRead := sync.OnceFunc(func() { close(finishRead) })
 	releaseWrite := sync.OnceFunc(func() { close(finishWrite) })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/fixture/source":
+			if fetches.Add(1) == 1 {
+				close(fetching)
+				<-finishFetch
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/users/tester/history/shows/7":
 			if reads.Add(1) == 1 {
 				close(reading)
@@ -57,6 +73,7 @@ func TestSyncHistoryLock(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
+	t.Cleanup(releaseFetch)
 	t.Cleanup(releaseRead)
 	t.Cleanup(releaseWrite)
 
@@ -103,6 +120,12 @@ func TestSyncHistoryLock(t *testing.T) {
 			t.Fatalf("live sync during %s: got %v, want a lock contention error", stage, err)
 		}
 	}
+	waitFor(fetching, "source fetch")
+	checkBlocked("source fetch")
+	if fetches.Load() != 1 || reads.Load() != 0 || writes.Load() != 0 {
+		t.Fatal("blocked sync fetched a source or contacted Trakt")
+	}
+	releaseFetch()
 	waitFor(reading, "history read")
 	checkBlocked("history read")
 	if reads.Load() != 1 || writes.Load() != 0 {
@@ -142,7 +165,20 @@ func runFakeSync(endpoint string, dryRun bool) error {
 	client := api.NewAPIClientWithCredentials(api.Credentials{ClientID: "synthetic", AccessToken: "synthetic", UserSlug: "tester"})
 	client.Endpoint = endpoint
 	client.Client.Timeout = 5 * time.Second
-	cfg := &sources.Config{Allow: []string{testShow}, Overrides: map[string]int{testShow: 7}}
-	watches := []sources.Watch{{Kind: sources.KindEpisode, ShowTitle: testShow, Season: 1, Episode: 2}}
-	return syncHistory(&syncReport{DryRun: dryRun}, &client, cfg, watches, nil, syncPlanOpts{now: testNow})
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("dry-run", dryRun, "")
+	return runSyncWith(cmd, func(rep *syncReport, cfg *sources.Config, _ []string, _ time.Duration, _ int) error {
+		resp, err := client.Client.Get(endpoint + "/fixture/source")
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("fake source returned %s", resp.Status)
+		}
+		cfg.Allow = []string{testShow}
+		cfg.Overrides = map[string]int{testShow: 7}
+		watches := []sources.Watch{{Kind: sources.KindEpisode, ShowTitle: testShow, Season: 1, Episode: 2}}
+		return syncHistory(rep, &client, cfg, watches, nil, syncPlanOpts{now: testNow})
+	})
 }

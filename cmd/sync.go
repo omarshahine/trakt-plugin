@@ -49,7 +49,11 @@ one Trakt season in two, that includes the half you have not watched: log the
 episodes you did watch by hand on trakt.tv instead.
 
 With --json, each pending_review entry has hold_keys. Keep the keys between
-runs: a key you have not seen before is a new hold. Use --dry-run to preview.`,
+runs: a key you have not seen before is a new hold. Use --dry-run to preview.
+
+Only one live sync can run at a time for the same home directory. A second run
+reports "another sync is already running" and exits with status 1 before
+fetching sources. Dry runs do not acquire the lock.`,
 	RunE:         runSync,
 	SilenceUsage: true,
 }
@@ -121,6 +125,11 @@ type syncReport struct {
 }
 
 func runSync(cmd *cobra.Command, _ []string) error {
+	return runSyncWith(cmd, syncFromSources)
+}
+
+// runSyncWith validates the configuration and locks live syncs before work starts.
+func runSyncWith(cmd *cobra.Command, run func(*syncReport, *sources.Config, []string, time.Duration, int) error) error {
 	path, _ := cmd.Flags().GetString("config")
 	explicit := path != ""
 	if path == "" {
@@ -148,47 +157,14 @@ func runSync(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	now := time.Now()
-	cookies := sources.CommandCookieLoader(cfg.CookieCommand)
-	want := map[string]bool{}
-	for _, s := range cfg.EnabledSources() {
-		if len(only) == 0 || contains(only, s) {
-			want[s] = true
-		}
-	}
-
-	// Collect. Up Next runs first so HBO Max can check the shows it saw.
-	rep.Sources = map[string]syncSourceReport{}
-	var watches []sources.Watch
-	run := func(s sources.Source) {
-		got, err := s.Fetch(ctx)
-		r := syncSourceReport{Items: len(got)}
+	if !dryRun {
+		lock, err := acquireSyncLock()
 		if err != nil {
-			r.Error = err.Error()
+			return err
 		}
-		rep.Sources[s.Name()] = r
-		watches = append(watches, got...)
+		defer lock.Close() // The OS also releases the lock if this process dies.
 	}
-	upnext := &sources.UpNext{Cookies: cookies}
-	if want["upnext"] {
-		run(upnext)
-	}
-	if want["netflix"] {
-		run(&sources.Netflix{Cookies: cookies, Profile: cfg.Sources.Netflix.Profile})
-	}
-	if want["hbomax"] {
-		run(&sources.HBOMax{Cookies: cookies, Profile: cfg.Sources.HBOMax.Profile, Candidates: upnext.Unlabeled})
-	}
-	if want["paramount"] {
-		run(&sources.Paramount{Cookies: cookies, MinProgress: cfg.Sources.Paramount.MinProgress, Profile: cfg.Sources.Paramount.Profile})
-	}
-
-	client := api.NewAPIClient()
-	if err := syncHistory(rep, &client, cfg, watches, upnext.Pointers, syncPlanOpts{
-		now: now, since: since, maxNew: maxNew, holdInferred: rep.Sources["upnext"].Error != "",
-	}); err != nil {
+	if err := run(rep, cfg, only, since, maxNew); err != nil {
 		return err
 	}
 
@@ -203,15 +179,52 @@ func runSync(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
+func syncFromSources(rep *syncReport, cfg *sources.Config, only []string, since time.Duration, maxNew int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	now := time.Now()
+	cookies := sources.CommandCookieLoader(cfg.CookieCommand)
+	want := map[string]bool{}
+	for _, s := range cfg.EnabledSources() {
+		if len(only) == 0 || contains(only, s) {
+			want[s] = true
+		}
+	}
+
+	// Collect. Up Next runs first so HBO Max can check the shows it saw.
+	rep.Sources = map[string]syncSourceReport{}
+	var watches []sources.Watch
+	fetch := func(s sources.Source) {
+		got, err := s.Fetch(ctx)
+		r := syncSourceReport{Items: len(got)}
+		if err != nil {
+			r.Error = err.Error()
+		}
+		rep.Sources[s.Name()] = r
+		watches = append(watches, got...)
+	}
+	upnext := &sources.UpNext{Cookies: cookies}
+	if want["upnext"] {
+		fetch(upnext)
+	}
+	if want["netflix"] {
+		fetch(&sources.Netflix{Cookies: cookies, Profile: cfg.Sources.Netflix.Profile})
+	}
+	if want["hbomax"] {
+		fetch(&sources.HBOMax{Cookies: cookies, Profile: cfg.Sources.HBOMax.Profile, Candidates: upnext.Unlabeled})
+	}
+	if want["paramount"] {
+		fetch(&sources.Paramount{Cookies: cookies, MinProgress: cfg.Sources.Paramount.MinProgress, Profile: cfg.Sources.Paramount.Profile})
+	}
+
+	client := api.NewAPIClient()
+	return syncHistory(rep, &client, cfg, watches, upnext.Pointers, syncPlanOpts{
+		now: now, since: since, maxNew: maxNew, holdInferred: rep.Sources["upnext"].Error != "",
+	})
+}
+
 // syncHistory plans and, for a live run, writes Trakt history.
 func syncHistory(rep *syncReport, client *api.APIClient, cfg *sources.Config, watches []sources.Watch, pointers []sources.Pointer, opts syncPlanOpts) error {
-	if !rep.DryRun {
-		lock, err := acquireSyncLock()
-		if err != nil {
-			return err
-		}
-		defer lock.Close() // The OS also releases the lock if this process dies.
-	}
 	if err := planSync(rep, client, cfg, watches, pointers, opts); err != nil {
 		return err
 	}

@@ -45,6 +45,11 @@ func TestClawHubVerify(t *testing.T) {
 		{"public without metadata", "published", "", "Could not verify scan status or source commit", true},
 		{"public with empty metadata", "published", "empty", "Could not verify scan status or source commit", true},
 		{"public and clean", "published", "clean", "ClawHub published 2.3.4", true},
+		{"pending scan becomes clean", "published", "pending-to-clean", "attempt 2: version=2.3.4 state=published", true},
+		{"pending scan at deadline", "published", "pending", "scan status is still pending after 20 attempts", true},
+		{"scan did not run by deadline", "published", "not-run", "scan status is still not-run after 20 attempts", true},
+		{"publication fails after pending scan", "withdrawn", "pending", "last state: absent", false},
+		{"malicious scan", "published", "malicious", "scan status malicious", false},
 		{"suspicious scan", "published", "suspicious", "scan status suspicious", false},
 		{"wrong commit", "published", "wrong", "source commit differs", false},
 		{"pending", "pending", "", "state=pending", false},
@@ -59,9 +64,14 @@ func TestClawHubVerify(t *testing.T) {
 sleep() { :; }
 clawhub() {
   if [[ "$*" == "package inspect trakt-tools --version 2.3.4 --json" ]]; then
-    case "$METADATA_FIXTURE" in
-      clean|suspicious)
-        printf '{"version":{"version":"2.3.4","verification":{"scanStatus":"%s","sourceCommit":"synthetic"}}}\n' "$METADATA_FIXTURE"
+    scan=$METADATA_FIXTURE
+    if [[ "$scan" == pending-to-clean ]]; then
+      scan=pending
+      if [[ "$attempt" -ge 2 ]]; then scan=clean; fi
+    fi
+    case "$scan" in
+      clean|suspicious|malicious|pending|not-run)
+        printf '{"version":{"version":"2.3.4","verification":{"scanStatus":"%s","sourceCommit":"synthetic"}}}\n' "$scan"
         return 0 ;;
       wrong)
         echo '{"version":{"version":"2.3.4","verification":{"scanStatus":"clean","sourceCommit":"another"}}}'
@@ -74,12 +84,17 @@ clawhub() {
     echo "unexpected command: $*" >&2
     return 1
   fi
-  case "$PUBLICATION_FIXTURE" in
+  state=$PUBLICATION_FIXTURE
+  if [[ "$state" == withdrawn ]]; then
+    state=absent
+    if [[ "$attempt" -eq 1 ]]; then state=published; fi
+  fi
+  case "$state" in
     error) echo 'synthetic registry error' >&2; return 1 ;;
     invalid) echo '<html>'; return 0 ;;
     wrong) echo '{"name":"trakt-tools","state":"published","version":"2.3.3"}'; return 0 ;;
   esac
-  printf '{"name":"trakt-tools","state":"%s","version":"2.3.4"}\n' "$PUBLICATION_FIXTURE"
+  printf '{"name":"trakt-tools","state":"%s","version":"2.3.4"}\n' "$state"
 }
 `
 			cmd := exec.Command(bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", script+verify)
@@ -87,6 +102,9 @@ clawhub() {
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != tt.success || !strings.Contains(string(out), tt.message) {
 				t.Errorf("Verify error = %v, want success %t and %q in output:\n%s", err, tt.success, tt.message, out)
+			}
+			if tt.metadata == "pending-to-clean" && strings.Contains(string(out), "attempt 3:") {
+				t.Errorf("Verify kept polling after the scan became clean:\n%s", out)
 			}
 		})
 	}

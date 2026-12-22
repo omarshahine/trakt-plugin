@@ -80,7 +80,6 @@ jobs:
         env:
           EXPECTED: ${{ steps.version.outputs.version }}
         run: |
-          STATE=unknown
           for attempt in $(seq 1 20); do
             STATE=unknown
             if PUBLICATION=$(clawhub package publication trakt-tools --version "$EXPECTED" --json); then
@@ -102,14 +101,15 @@ jobs:
             fi
 
             echo "attempt $attempt: version=$EXPECTED state=$STATE"
+            SCAN=unknown
             if [ "$STATE" = published ]; then
               if METADATA=$(clawhub package inspect trakt-tools --version "$EXPECTED" --json); then
-                if ! printf '%s' "$METADATA" | node -e '
+                if ! SCAN=$(printf '%s' "$METADATA" | node -e '
                   let metadata;
                   try {
                     metadata = JSON.parse(require("fs").readFileSync(0, "utf8"));
                   } catch {
-                    console.log("::warning::ClawHub metadata response is invalid. Could not verify scan status or source commit.");
+                    console.error("::warning::ClawHub metadata response is invalid. Could not verify scan status or source commit.");
                     process.exit(0);
                   }
                   const {package: p, version: v} = metadata ?? {};
@@ -117,7 +117,7 @@ jobs:
                   const verification = v?.version === process.env.EXPECTED ? v.verification : null;
                   const scan = verification?.scanStatus ?? latest?.scanStatus ?? latest?.verification?.scanStatus;
                   const commit = verification?.sourceCommit ?? latest?.verification?.sourceCommit;
-                  if (scan && scan !== "clean") {
+                  if (scan === "suspicious" || scan === "malicious") {
                     console.error("::error::ClawHub reported scan status " + scan + " for " + process.env.EXPECTED + ".");
                     process.exitCode = 1;
                   }
@@ -125,17 +125,29 @@ jobs:
                     console.error("::error::ClawHub source commit differs from the release commit.");
                     process.exitCode = 1;
                   }
-                  if (!scan) console.log("::warning::ClawHub scan status unavailable.");
-                  if (!commit) console.log("::warning::ClawHub source commit unavailable.");
-                '; then
+                  if (!scan) console.error("::warning::ClawHub scan status unavailable.");
+                  if (!commit) console.error("::warning::ClawHub source commit unavailable.");
+                  console.log(scan ?? "unknown");
+                '); then
                   exit 1
                 fi
               else
                 if [ -n "$METADATA" ]; then printf '%s\n' "$METADATA" >&2; fi
                 echo "::warning::ClawHub metadata unavailable. Could not verify scan status or source commit."
               fi
-              echo "ClawHub published $EXPECTED"
-              exit 0
+              case "$SCAN" in
+                pending|not-run)
+                  echo "ClawHub scan status for $EXPECTED: $SCAN"
+                  if [ "$attempt" -eq 20 ]; then
+                    echo "::warning::ClawHub published $EXPECTED, but its scan status is still $SCAN after 20 attempts."
+                    exit 0
+                  fi
+                  ;;
+                *)
+                  echo "ClawHub published $EXPECTED"
+                  exit 0
+                  ;;
+              esac
             fi
             if [ "$STATE" = failed ]; then break; fi
             if [ "$attempt" -lt 20 ]; then sleep 30; fi
