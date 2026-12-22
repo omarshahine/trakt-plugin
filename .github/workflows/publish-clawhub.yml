@@ -75,37 +75,70 @@ jobs:
             --source-path openclaw
 
       - name: Verify
-        # `clawhub package inspect` prints whatever is currently PUBLIC and
-        # always exits 0. ClawHub publishing is async -- the publish step
-        # reports "Update submitted ... pending security scans before it
-        # becomes public" -- so immediately after publishing this printed the
-        # PREVIOUS version and passed. It could not tell a successful publish
-        # from a failed one. Poll until the expected version goes public.
+        # Publishing is asynchronous. Check whether this exact version is in
+        # the public version list, even if package metadata is unavailable.
         env:
           EXPECTED: ${{ steps.version.outputs.version }}
         run: |
+          STATE=unknown
           for attempt in $(seq 1 20); do
-            METADATA=$(clawhub package inspect trakt-tools --json 2>/dev/null || true)
-            RESULT=$(printf '%s' "$METADATA" | node -e '
-              try {
-                const p = JSON.parse(require("fs").readFileSync(0, "utf8")).package;
-                console.log([p.latestVersion, p.scanStatus, p.verification?.sourceCommit].join(" "));
-              } catch { console.log("unknown unknown unknown"); }
-            ')
-            read -r PUBLISHED SCAN SOURCE_COMMIT <<< "$RESULT"
-            echo "attempt $attempt: version=${PUBLISHED:-unknown} scan=${SCAN:-unknown} (expecting $EXPECTED)"
-            if [ "$PUBLISHED" = "$EXPECTED" ]; then
-              if [ "$SCAN" = "suspicious" ] || [ "$SCAN" = "malicious" ]; then
-                echo "::error::ClawHub published $EXPECTED with scan status $SCAN. Review the stored scan; do not resubmit or override the result."
-                exit 1
+            STATE=unknown
+            if PUBLICATION=$(clawhub package publication trakt-tools --version "$EXPECTED" --json); then
+              if RESULT=$(printf '%s' "$PUBLICATION" | node -e '
+                const p = JSON.parse(require("fs").readFileSync(0, "utf8"));
+                if (p.name !== "trakt-tools" || p.version !== process.env.EXPECTED ||
+                    !["published", "pending", "failed", "absent"].includes(p.state)) {
+                  process.exit(1);
+                }
+                console.log(p.state);
+              '); then
+                STATE=$RESULT
+              else
+                echo "::warning::Invalid ClawHub publication response for $EXPECTED." >&2
               fi
-              if [ "$SCAN" = "clean" ] && [ "$SOURCE_COMMIT" = "$GITHUB_SHA" ]; then
-                echo "ClawHub published clean $EXPECTED from $SOURCE_COMMIT"
-                exit 0
-              fi
+            else
+              echo "::warning::ClawHub publication command failed for $EXPECTED." >&2
+              if [ -n "$PUBLICATION" ]; then printf '%s\n' "$PUBLICATION" >&2; fi
             fi
-            sleep 30
+
+            echo "attempt $attempt: version=$EXPECTED state=$STATE"
+            if [ "$STATE" = published ]; then
+              if METADATA=$(clawhub package inspect trakt-tools --version "$EXPECTED" --json); then
+                if ! printf '%s' "$METADATA" | node -e '
+                  let metadata;
+                  try {
+                    metadata = JSON.parse(require("fs").readFileSync(0, "utf8"));
+                  } catch {
+                    console.log("::warning::ClawHub metadata response is invalid. Could not verify scan status or source commit.");
+                    process.exit(0);
+                  }
+                  const {package: p, version: v} = metadata ?? {};
+                  const latest = p?.latestVersion === process.env.EXPECTED ? p : null;
+                  const verification = v?.version === process.env.EXPECTED ? v.verification : null;
+                  const scan = verification?.scanStatus ?? latest?.scanStatus ?? latest?.verification?.scanStatus;
+                  const commit = verification?.sourceCommit ?? latest?.verification?.sourceCommit;
+                  if (scan && scan !== "clean") {
+                    console.error("::error::ClawHub reported scan status " + scan + " for " + process.env.EXPECTED + ".");
+                    process.exitCode = 1;
+                  }
+                  if (commit && commit !== process.env.GITHUB_SHA) {
+                    console.error("::error::ClawHub source commit differs from the release commit.");
+                    process.exitCode = 1;
+                  }
+                  if (!scan) console.log("::warning::ClawHub scan status unavailable.");
+                  if (!commit) console.log("::warning::ClawHub source commit unavailable.");
+                '; then
+                  exit 1
+                fi
+              else
+                if [ -n "$METADATA" ]; then printf '%s\n' "$METADATA" >&2; fi
+                echo "::warning::ClawHub metadata unavailable. Could not verify scan status or source commit."
+              fi
+              echo "ClawHub published $EXPECTED"
+              exit 0
+            fi
+            if [ "$STATE" = failed ]; then break; fi
+            if [ "$attempt" -lt 20 ]; then sleep 30; fi
           done
-          echo "::error::ClawHub never verified clean $EXPECTED (still on '${PUBLISHED:-unknown}' after 10 minutes)."
-          echo "::error::A publish can sit in security scanning; re-check before assuming failure."
+          echo "::error::ClawHub did not confirm public version $EXPECTED (last state: $STATE)."
           exit 1

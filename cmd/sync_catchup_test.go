@@ -370,7 +370,7 @@ func TestSyncHoldsWhenPositionsMayBeMissing(t *testing.T) {
 			unresolved: []string{"show: " + testShow}},
 		{name: "failed lookup of another title",
 			searchErrs: map[string]int{other: 1}, ptrs: []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
-			planned: "S1E5", held: "S01E03 S01E04"},
+			planned: "S1E5", held: "S01E03 S01E04", unresolved: []string{"show: " + other}},
 		{name: "another title without a match",
 			ptrs:    []ptr{here, {context: "Continue", season: 1, episode: 1, show: other}},
 			planned: "S1E3 S1E4 S1E5"},
