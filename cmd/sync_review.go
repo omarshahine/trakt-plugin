@@ -15,9 +15,10 @@ var syncApproveCmd = &cobra.Command{
 	Short: "Approve titles held for review so future syncs add them",
 	Long: `Add titles to the sync config's allow list (and drop them from deny).
 
-Shows already in your Trakt history sync automatically. A show you have never
-logged, and any movie, is held for review so someone else's viewing on a
-shared account never lands in your history. Approving lets the next
+Confirmed watches of shows already in your Trakt history, and short unbroken
+catch-ups, sync automatically. Implied episodes outside that rule are held. A
+show you have never logged, and any movie, is held so someone else's viewing
+on a shared account never lands in your history. Approving lets the next
 ` + "`trakt-cli sync`" + ` add it.`,
 	Args:         cobra.MinimumNArgs(1),
 	SilenceUsage: true,

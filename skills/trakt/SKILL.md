@@ -157,7 +157,9 @@ trakt-cli sync deny "Title"
 ```
 
 - JSON output: `{ "enabled", "sources": {name: {items, error}}, "planned", "pending_review", "skipped_denied", "skipped_old", "already_watched", "unresolved", "added" }`
-- Confirmed episodes of shows already in history sync automatically; new shows, all movies, and implied episodes (e.g. skipped ones before an Up Next pointer) land in `pending_review` and are NOT written. Ask the user before running `sync approve` for any title; never approve on their behalf
+- Confirmed episodes of shows already in history sync automatically; so does a short unbroken run of episodes between the highest logged one in a season and the Up Next position (`"inferred": true`). New shows, all movies, and other implied episodes (e.g. skipped ones, or a season with nothing logged) land in `pending_review` and are NOT written. Ask the user before running `sync approve` for any title; never approve on their behalf
+- Each `pending_review` entry has `hold_keys` (`show:<trakt id>:s<season>` or `movie:<trakt id>`), stable across runs. A key not seen in earlier runs is a new hold
+- `unresolved` also lists seasons Up Next reports as finished whose last episode Trakt could not confirm; nothing is written for them
 - Use `sync deny` for titles the user says belong to someone else
 
 ### Search

@@ -428,3 +428,38 @@ func TestParamountProfileRejectsFailedLookup(t *testing.T) {
 		t.Error("success:false must not verify a profile")
 	}
 }
+
+func TestUpNextNextSeason(t *testing.T) {
+	item := func(context string, season, episode int) upNextItem {
+		return upNextItem{Type: "Episode", ShowTitle: "Paper Comets", SeasonNumber: season, EpisodeNumber: episode, Context: context}
+	}
+	for _, tt := range []struct {
+		name     string
+		item     upNextItem
+		season   int // finished season, 0 for none
+		pointers int
+	}{
+		{"next season", item("NextSeason", 3, 1), 2, 1},
+		{"first season", item("NextSeason", 1, 1), 0, 1},
+		{"mid-season", item("NextSeason", 3, 2), 0, 1},
+		{"specials", item("NextSeason", 0, 1), 0, 0},
+		{"unknown context", item("JustAdded", 3, 1), 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			items := []upNextItem{tt.item}
+			if got := UpNextPointers(items); len(got) != tt.pointers {
+				t.Errorf("pointers = %+v", got)
+			}
+			got := InferUpNext(items)
+			if tt.season == 0 {
+				if len(got) != 0 {
+					t.Errorf("want nothing, got %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 || !got[0].SeasonEnd || got[0].Season != tt.season || got[0].Episode != 0 || got[0].NeedsReview || got[0].Inferred {
+				t.Errorf("got %+v", got)
+			}
+		})
+	}
+}

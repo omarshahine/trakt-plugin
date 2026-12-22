@@ -14,18 +14,29 @@ import (
 // as Paramount+, Hulu, HBO Max, Peacock, Prime Video) on all of the user's
 // Apple devices.
 //
-// Each entry is a pointer. Only "NextEpisode" at SxEy proves something: the
-// viewer finished SxE(y-1), which is reported as a confirmed watch. Earlier
+// Each entry is a pointer. Two contexts prove something: "NextEpisode" at
+// SxEy means the viewer finished SxE(y-1), and "NextSeason" at S(x+1)E1 means
+// they finished season x. Both are reported as confirmed watches. Earlier
 // episodes, and everything before a "Continue" pointer, are only implied (the
 // viewer may have skipped ahead, or someone else may share the Apple ID), so
-// they are reported with NeedsReview set and are never written without the
-// user's approval. Movies in Up Next are in progress or unstarted, so they
-// are never reported.
+// they are reported with NeedsReview set; the caller decides whether Trakt
+// history supports them. Movies in Up Next are in progress or unstarted, so
+// they are never reported.
 type UpNext struct {
 	Cookies CookieLoader
 	// Unlabeled collects show titles whose app is not named in the
 	// response (HBO Max reports this way), for the HBO Max source.
 	Unlabeled map[string]time.Time
+	// Pointers lists every episode pointer on the shelf, including those
+	// that imply no watch, so the caller can spot conflicting positions.
+	Pointers []Pointer
+}
+
+// Pointer is one show's position in Up Next.
+type Pointer struct {
+	ShowTitle       string
+	Season, Episode int
+	When            time.Time
 }
 
 func (u *UpNext) Name() string { return "upnext" }
@@ -138,6 +149,7 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 			}
 		}
 	}
+	u.Pointers = UpNextPointers(all)
 	return InferUpNext(all), nil
 }
 
@@ -190,16 +202,47 @@ func ParseUpNext(body []byte) ([]upNextItem, map[string]string, string, error) {
 	return items, ch, page.Data.Shelf.NextToken, nil
 }
 
+// positional reports whether an item says where the viewer is in a show.
+// Other contexts (e.g. a show just added to Up Next) say nothing.
+func (it upNextItem) positional() bool {
+	if it.Type != "Episode" || it.ShowTitle == "" || it.SeasonNumber <= 0 || it.EpisodeNumber <= 0 {
+		return false
+	}
+	return it.Context == "NextEpisode" || it.Context == "Continue" || it.Context == "NextSeason"
+}
+
+// UpNextPointers lists the position each Up Next item reports.
+func UpNextPointers(items []upNextItem) []Pointer {
+	var out []Pointer
+	for _, it := range items {
+		if it.positional() {
+			out = append(out, Pointer{ShowTitle: it.ShowTitle, Season: it.SeasonNumber, Episode: it.EpisodeNumber, When: it.When()})
+		}
+	}
+	return out
+}
+
 // InferUpNext turns Up Next pointers into watches. "NextEpisode" at SxEy
 // confirms SxE(y-1); every other earlier episode in the season is implied
-// only and marked NeedsReview.
+// only and marked NeedsReview. "NextSeason" at SxE1 confirms the end of season
+// x-1 and says nothing about older seasons. Specials (season 0) are ignored.
 func InferUpNext(items []upNextItem) []Watch {
 	var out []Watch
 	for _, it := range items {
-		if it.Type != "Episode" || it.ShowTitle == "" || it.SeasonNumber <= 0 || it.EpisodeNumber <= 1 {
+		if !it.positional() {
 			continue
 		}
-		if it.Context != "NextEpisode" && it.Context != "Continue" {
+		if it.Context == "NextSeason" {
+			if it.EpisodeNumber == 1 && it.SeasonNumber > 1 {
+				out = append(out, Watch{
+					Kind:      KindEpisode,
+					Source:    "upnext",
+					ShowTitle: it.ShowTitle,
+					Season:    it.SeasonNumber - 1,
+					WatchedAt: it.When(),
+					SeasonEnd: true,
+				})
+			}
 			continue
 		}
 		for e := 1; e < it.EpisodeNumber; e++ {
@@ -213,6 +256,7 @@ func InferUpNext(items []upNextItem) []Watch {
 				WatchedAt:   it.When(),
 				Inferred:    !confirmed,
 				NeedsReview: !confirmed,
+				RunEnd:      it.EpisodeNumber - 1,
 			})
 		}
 	}

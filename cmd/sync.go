@@ -32,9 +32,18 @@ cookie_command that prints your browser cookies for a domain.
 
 Sources: upnext (Apple TV app Up Next via tv.apple.com), netflix, hbomax,
 paramount. Items on the deny list, older than "since", or already in your
-history are skipped. Shows you already have plays for sync automatically;
-any other show, and every movie, is held for review until you approve it
-with ` + "`trakt-cli sync approve <title>`" + `. Use --dry-run to preview.`,
+history are skipped. Confirmed watches of shows you already have plays for
+sync automatically. Any other show, and every movie, is held for review until
+you approve it with ` + "`trakt-cli sync approve <title>`" + `.
+
+Up Next only gives a position per show, so earlier episodes are implied. They
+are added automatically only as a short catch-up: an unbroken run in one
+season, from the episode after the highest one in your history up to the
+position. Episodes below that highest one, seasons you have not logged, runs
+of more than 10 episodes, and shows with conflicting positions are held.
+
+With --json, each pending_review entry has hold_keys. Keep the keys between
+runs: a key you have not seen before is a new hold. Use --dry-run to preview.`,
 	RunE:         runSync,
 	SilenceUsage: true,
 }
@@ -63,6 +72,7 @@ type syncPlanned struct {
 	Inferred  bool   `json:"inferred,omitempty"`
 	// NeedsReview: evidence too weak to write without approval.
 	NeedsReview bool `json:"needs_review,omitempty"`
+	runEnd      int  // see sources.Watch.RunEnd
 }
 
 type syncPending struct {
@@ -72,6 +82,10 @@ type syncPending struct {
 	LastSeen string   `json:"last_seen"`
 	Sources  []string `json:"sources"`
 	Episodes []string `json:"episodes,omitempty"`
+	// HoldKeys identify this hold across runs: "show:<trakt id>:s<season>"
+	// per held season, or "movie:<trakt id>". A key absent from the caller's
+	// previous run is a new hold; more episodes in a held season keep the key.
+	HoldKeys []string `json:"hold_keys"`
 }
 
 type syncReport struct {
@@ -86,8 +100,9 @@ type syncReport struct {
 	AlreadyWatched int                         `json:"already_watched"`
 	Unresolved     []string                    `json:"unresolved,omitempty"`
 	Capped         []string                    `json:"capped,omitempty"`
-	// PendingReview holds titles not yet in Trakt history and not approved:
-	// nothing is written for them until `trakt-cli sync approve <title>`.
+	// PendingReview holds items with too little evidence to write: titles not
+	// in Trakt history, and implied episodes outside the catch-up rule. They
+	// are not written until `trakt-cli sync approve <title>`.
 	PendingReview []syncPending `json:"pending_review"`
 	Added         *struct {
 		Movies   int `json:"movies"`
@@ -161,6 +176,46 @@ func runSync(cmd *cobra.Command, _ []string) error {
 		run(&sources.Paramount{Cookies: cookies, MinProgress: cfg.Sources.Paramount.MinProgress, Profile: cfg.Sources.Paramount.Profile})
 	}
 
+	client := api.NewAPIClient()
+	if err := planSync(rep, &client, cfg, watches, upnext.Pointers, syncPlanOpts{now: now, since: since, maxNew: maxNew}); err != nil {
+		return err
+	}
+
+	if !dryRun && len(rep.Planned) > 0 {
+		resp, err := client.SyncHistory(buildSyncReq(rep.Planned))
+		if err != nil {
+			return err
+		}
+		rep.Added = &struct {
+			Movies   int `json:"movies"`
+			Episodes int `json:"episodes"`
+		}{resp.Added.Movies, resp.Added.Episodes}
+		rep.NotFound = len(resp.NotFound.Movies) + len(resp.NotFound.Shows) + len(resp.NotFound.Seasons) + len(resp.NotFound.Episodes)
+	}
+
+	if err := emitSync(rep, ""); err != nil {
+		return err
+	}
+	for _, r := range rep.Sources {
+		if r.Error != "" {
+			return fmt.Errorf("one or more sources failed")
+		}
+	}
+	return nil
+}
+
+// syncPlanOpts are the run settings planSync needs.
+type syncPlanOpts struct {
+	now    time.Time
+	since  time.Duration
+	maxNew int
+}
+
+// planSync decides what to write. It fills rep.Planned, rep.PendingReview and
+// the skip counters, and only reads from Trakt.
+func planSync(rep *syncReport, client *api.APIClient, cfg *sources.Config, watches []sources.Watch, pointers []sources.Pointer, opts syncPlanOpts) error {
+	now, since, maxNew := opts.now, opts.since, opts.maxNew
+
 	// Filter: deny list and age window. Unknown times become "now".
 	var kept []sources.Watch
 	for _, w := range watches {
@@ -178,14 +233,26 @@ func runSync(cmd *cobra.Command, _ []string) error {
 		kept = append(kept, w)
 	}
 
-	client := api.NewAPIClient()
-	res := newResolver(&client, cfg)
+	positions := map[string]map[seasonEp]bool{}
+	for _, p := range pointers {
+		if since > 0 && !p.When.IsZero() && now.Sub(p.When) > since {
+			continue
+		}
+		t := sources.Normalize(p.ShowTitle)
+		if positions[t] == nil {
+			positions[t] = map[seasonEp]bool{}
+		}
+		positions[t][seasonEp{p.Season, p.Episode}] = true
+	}
+
+	res := newResolver(client, cfg)
 	defer res.save()
 
 	type epKey struct{ show, season, episode int }
 	episodes := map[epKey]syncPlanned{}
 	movies := map[int]syncPlanned{}
 	showTitles := map[int]string{}
+	showPositions := map[int]map[seasonEp]bool{}
 	unresolved := map[string]bool{}
 
 	for _, w := range kept {
@@ -206,22 +273,49 @@ func runSync(cmd *cobra.Command, _ []string) error {
 				unresolved["show: "+w.ShowTitle] = true
 				continue
 			}
-			ep := w.Episode
-			if ep == 0 {
-				ep = res.episodeByTitle(id, w.Season, w.EpisodeTitle)
-				if ep == 0 {
+			if w.Source == "upnext" {
+				if showPositions[id] == nil {
+					showPositions[id] = map[seasonEp]bool{}
+				}
+				for pos := range positions[sources.Normalize(w.ShowTitle)] {
+					showPositions[id][pos] = true
+				}
+			}
+			var found []sources.Watch
+			switch {
+			case w.SeasonEnd:
+				eps, ok := finishedSeason(res.seasons(id), w.Season, now)
+				if !ok {
+					unresolved[fmt.Sprintf("season: %s S%d finished, but its last episode is unknown", w.ShowTitle, w.Season)] = true
+					continue
+				}
+				last := eps[len(eps)-1]
+				for _, ep := range eps {
+					e := w
+					e.Episode, e.RunEnd = ep, last
+					e.Inferred, e.NeedsReview = ep != last, ep != last
+					found = append(found, e)
+				}
+			case w.Episode == 0:
+				w.Episode = res.episodeByTitle(id, w.Season, w.EpisodeTitle)
+				if w.Episode == 0 {
 					unresolved[fmt.Sprintf("episode: %s S%d %q", w.ShowTitle, w.Season, w.EpisodeTitle)] = true
 					continue
 				}
+				found = append(found, w)
+			default:
+				found = append(found, w)
 			}
 			showTitles[id] = title
-			k := epKey{id, w.Season, ep}
-			p := syncPlanned{Kind: "episode", Title: title, TraktID: id, Season: w.Season, Episode: ep,
-				WatchedAt: w.WatchedAt.UTC().Format(time.RFC3339), Source: w.Source, Inferred: w.Inferred, NeedsReview: w.NeedsReview}
-			// Prefer stronger evidence (confirmed over needs-review, direct over
-			// inferred), then the earliest time.
-			if prev, dup := episodes[k]; !dup || evidenceRank(p) > evidenceRank(prev) || (evidenceRank(p) == evidenceRank(prev) && p.WatchedAt < prev.WatchedAt) {
-				episodes[k] = p
+			for _, w := range found {
+				k := epKey{id, w.Season, w.Episode}
+				p := syncPlanned{Kind: "episode", Title: title, TraktID: id, Season: w.Season, Episode: w.Episode,
+					WatchedAt: runTime(w).UTC().Format(time.RFC3339), Source: w.Source, Inferred: w.Inferred, NeedsReview: w.NeedsReview, runEnd: w.RunEnd}
+				// Prefer stronger evidence (confirmed over needs-review, direct over
+				// inferred), then the earliest time.
+				if prev, dup := episodes[k]; !dup || evidenceRank(p) > evidenceRank(prev) || (evidenceRank(p) == evidenceRank(prev) && p.WatchedAt < prev.WatchedAt) {
+					episodes[k] = p
+				}
 			}
 		}
 	}
@@ -251,12 +345,16 @@ func runSync(cmd *cobra.Command, _ []string) error {
 			}
 			continue
 		}
-		// Known show: weak evidence (e.g. episodes implied by an Up Next
-		// pointer) still needs approval, so a skipped episode or someone
-		// else's viewing is never written automatically.
+		// Known show: episodes implied by an Up Next pointer are written only
+		// as a contiguous catch-up. Anything else still needs approval, so a
+		// skipped episode is never written automatically.
 		if !cfg.Allowed(showTitles[id]) {
 			var auto, weak []syncPlanned
+			run := catchUpRun(fresh, watched, showPositions[id], func() []api.SeasonEpisodes { return res.seasons(id) }, now)
 			for _, p := range fresh {
+				if run[seasonEp{p.Season, p.Episode}] {
+					p.NeedsReview = false
+				}
 				if p.NeedsReview {
 					weak = append(weak, p)
 				} else {
@@ -275,7 +373,7 @@ func runSync(cmd *cobra.Command, _ []string) error {
 		rep.Planned = append(rep.Planned, fresh...)
 	}
 	if len(movies) > 0 {
-		seen, err := watchedMovieIDs(&client)
+		seen, err := watchedMovieIDs(client)
 		if err != nil {
 			return fmt.Errorf("read movie history: %w", err)
 		}
@@ -307,27 +405,6 @@ func runSync(cmd *cobra.Command, _ []string) error {
 	})
 	sort.Strings(rep.Capped)
 	sort.Slice(rep.PendingReview, func(i, j int) bool { return rep.PendingReview[i].LastSeen > rep.PendingReview[j].LastSeen })
-
-	if !dryRun && len(rep.Planned) > 0 {
-		resp, err := client.SyncHistory(buildSyncReq(rep.Planned))
-		if err != nil {
-			return err
-		}
-		rep.Added = &struct {
-			Movies   int `json:"movies"`
-			Episodes int `json:"episodes"`
-		}{resp.Added.Movies, resp.Added.Episodes}
-		rep.NotFound = len(resp.NotFound.Movies) + len(resp.NotFound.Shows) + len(resp.NotFound.Seasons) + len(resp.NotFound.Episodes)
-	}
-
-	if err := emitSync(rep, ""); err != nil {
-		return err
-	}
-	for _, r := range rep.Sources {
-		if r.Error != "" {
-			return fmt.Errorf("one or more sources failed")
-		}
-	}
 	return nil
 }
 
@@ -344,6 +421,7 @@ func evidenceRank(p syncPlanned) int {
 func pendingFrom(kind, title string, items []syncPlanned) syncPending {
 	p := syncPending{Kind: kind, Title: title, Items: len(items)}
 	srcs := map[string]bool{}
+	keys := map[string]bool{}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Season != items[j].Season {
 			return items[i].Season < items[j].Season
@@ -352,6 +430,14 @@ func pendingFrom(kind, title string, items []syncPlanned) syncPending {
 	})
 	for _, it := range items {
 		srcs[it.Source] = true
+		key := fmt.Sprintf("%s:%d", kind, it.TraktID)
+		if kind == "show" {
+			key += fmt.Sprintf(":s%d", it.Season)
+		}
+		if !keys[key] {
+			keys[key] = true
+			p.HoldKeys = append(p.HoldKeys, key)
+		}
 		if it.WatchedAt > p.LastSeen {
 			p.LastSeen = it.WatchedAt
 		}
@@ -457,7 +543,7 @@ func emitSync(rep *syncReport, message string) error {
 		fmt.Println("  capped:", c)
 	}
 	if len(rep.PendingReview) > 0 {
-		fmt.Println("Needs your review (not in your Trakt history yet; nothing written):")
+		fmt.Println("Needs your review (not enough evidence; nothing written):")
 		for _, p := range rep.PendingReview {
 			detail := ""
 			if len(p.Episodes) > 0 {
@@ -649,21 +735,23 @@ func (r *resolver) ownedIDs(kind string) map[int]bool {
 	return ids
 }
 
+// seasons returns a show's season listing, or nil if it cannot be read.
+func (r *resolver) seasons(showID int) []api.SeasonEpisodes {
+	seasons, ok := r.eps[showID]
+	if !ok {
+		// A failure is cached too: one retry per run is not worth the calls.
+		seasons, _ = r.client.GetSeasonEpisodes(showID)
+		r.eps[showID] = seasons
+	}
+	return seasons
+}
+
 func (r *resolver) episodeByTitle(showID, season int, title string) int {
 	if title == "" {
 		return 0
 	}
-	seasons, ok := r.eps[showID]
-	if !ok {
-		var err error
-		seasons, err = r.client.GetSeasonEpisodes(showID)
-		if err != nil {
-			return 0
-		}
-		r.eps[showID] = seasons
-	}
 	want := sources.Normalize(title)
-	for _, s := range seasons {
+	for _, s := range r.seasons(showID) {
 		if s.Number != season {
 			continue
 		}
