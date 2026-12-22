@@ -117,6 +117,7 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 	var all []upNextItem
 	channels := map[string]string{}
 	next := ""
+	var incomplete error
 	for i := 0; i < maxShelfPages; i++ {
 		q := url.Values{}
 		for k, v := range params {
@@ -135,6 +136,12 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 		items, ch, tok, err := ParseUpNext(resp.Body)
 		if err != nil {
 			return nil, err
+		}
+		// A page that was announced, or announces another, must have an item
+		// list, even an empty one. Without it, positions may be missing.
+		if items == nil && (next != "" || tok != "") {
+			incomplete = fmt.Errorf("tv.apple.com Up Next: page %d has no item list, list is incomplete", i+1)
+			break
 		}
 		all = append(all, items...)
 		for k, v := range ch {
@@ -155,11 +162,11 @@ func (u *UpNext) Fetch(ctx context.Context) ([]Watch, error) {
 		}
 	}
 	u.Pointers = UpNextPointers(all)
-	if next != "" {
-		// Still return what was read: confirmed watches hold on their own.
-		return InferUpNext(all), fmt.Errorf("tv.apple.com Up Next: more than %d pages, list is incomplete", maxShelfPages)
+	if incomplete == nil && next != "" {
+		incomplete = fmt.Errorf("tv.apple.com Up Next: more than %d pages, list is incomplete", maxShelfPages)
 	}
-	return InferUpNext(all), nil
+	// Even then, return what was read: confirmed watches hold on their own.
+	return InferUpNext(all), incomplete
 }
 
 type upNextItem struct {
