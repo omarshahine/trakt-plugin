@@ -30,7 +30,7 @@ const (
 
 // checkTitles compares the titles a service gave for a position with Trakt's
 // for the same numbers. Any difference wins, and a position Trakt does not
-// list differs. Only a title that occurs once in the show proves anything.
+// list differs. A match proves nothing if the show repeats the title.
 func checkTitles(seasons []api.SeasonEpisodes, at seasonEp, titles []string) titleAgreement {
 	ep, ok := findEpisode(seasons, at)
 	if !ok {
@@ -44,14 +44,13 @@ func checkTitles(seasons []api.SeasonEpisodes, at seasonEp, titles []string) tit
 	}
 	out := titleUnknown
 	for _, t := range titles {
-		if uses[sources.Normalize(t)] > 1 || uses[sources.Normalize(ep.title)] > 1 {
-			continue
-		}
 		switch compareTitles(t, ep.title) {
 		case titleDiffers:
 			return titleDiffers
 		case titleMatches:
-			out = titleMatches
+			if uses[sources.Normalize(t)] == 1 {
+				out = titleMatches
+			}
 		}
 	}
 	return out
@@ -84,15 +83,16 @@ func compareTitles(service, trakt string) titleAgreement {
 //
 // Contradictions, which hold everything:
 //   - the show has pointers at different positions, specials included;
-//   - Trakt does not list the pointer's episode, or its title clearly differs.
+//   - Trakt does not list the pointer's episode, or its title clearly differs;
+//   - an implied episode after the highest one in history for that season had
+//     not aired by the pointer's time.
 //
-// The last episode of a finished season is written if it had aired by the
-// pointer's time and either the title matches or the episode before it is in
-// history. Services split seasons, so without a match nothing else is.
+// The last episode of a finished season is written if either the title
+// matches or the episode before it is in history. Services split seasons, so without a match nothing else is.
 //
 // Earlier episodes are written only as an unbroken run that starts after the
-// highest one in history for that season, is at most maxCatchUpEpisodes long
-// and had aired by the pointer's time. A later logged season means the
+// highest one in history for that season and is at most maxCatchUpEpisodes
+// long. A later logged season means the
 // pointer went back (a rewatch), so what is missing is a gap, not a run.
 //
 // seasons is only called when something could be written.
@@ -132,16 +132,15 @@ func inferredWrites(fresh []syncPlanned, watched map[string]bool, positions map[
 	if agreement == titleDiffers {
 		return nil
 	}
+	for e := highest + 1; e <= end; e++ {
+		if !airedBy(listed, seasonEp{season, e}, from.at) {
+			return nil
+		}
+	}
 	write := map[seasonEp]bool{}
 	if from.seasonEnd {
-		finale := seasonEp{season, end}
-		if airedBy(listed, finale, from.at) && (agreement == titleMatches || watched[fmt.Sprintf("%d:%d", season, end-1)]) {
-			write[finale] = true
-		}
+		write[seasonEp{season, end}] = agreement == titleMatches || watched[fmt.Sprintf("%d:%d", season, end-1)]
 		run = run && agreement == titleMatches
-	}
-	for e := highest + 1; run && e <= end; e++ {
-		run = airedBy(listed, seasonEp{season, e}, from.at)
 	}
 	for e := highest + 1; run && e <= end; e++ {
 		write[seasonEp{season, e}] = true

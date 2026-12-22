@@ -261,12 +261,12 @@ Safety rules, in order: titles on `deny` are dropped; items older than `since` a
 - a run with an episode that had not aired at the position's time
 - a position Trakt does not list, or lists with a clearly different episode title, which means the service numbers the show differently
 
-A missing or generic title ("Episode 5"), or one the show uses more than once, neither proves nor contradicts anything. Specials (season 0) are never inferred.
+A missing or generic title ("Episode 5") neither proves nor contradicts anything, and neither does a matching title that the show uses more than once. Specials (season 0) are never inferred.
 
-**Finished seasons.** "Next season" at S*n*+1 E1 means you finished season *n*, but services can split one Trakt season in two. So sync compares episode titles first. Two different positions, or an episode that had not aired at the position's time, hold the last episode too. Otherwise:
+**Finished seasons.** "Next season" at S*n*+1 E1 means you finished season *n*, but services can split one Trakt season in two. So sync compares episode titles first. Two different positions, or an implied episode that had not aired at the position's time, hold the last episode too. Otherwise:
 
 - Same title at the position as Trakt's S*n*+1 E1: sync adds the last episode of season *n*, and the catch-up rule covers the ones before it.
-- Missing, generic or repeated title: sync adds only the last episode, and only if the one before it is already in your history.
+- Missing or generic title, or the same title when the show repeats it: sync adds only the last episode, and only if the one before it is already in your history.
 - Different title: everything is held.
 
 Seasons the position jumped over are not claimed. If Trakt does not list both seasons, or the last listed episode has not aired yet, the season is reported under `unresolved` and nothing is guessed.
@@ -282,7 +282,7 @@ trakt-cli sync --json > sync.json; status=$?
 jq -r '.pending_review[].hold_keys[]' sync.json | sort -u
 ```
 
-If a source fails, its holds are missing from that run. `status` is then non-zero, so add to your saved keys instead of replacing them.
+A failed source or a temporary Trakt error can leave holds out of a run. Replace your saved keys only when `status` is 0 and `unresolved` is missing or empty. Otherwise add the new keys to them: an extra saved key is harmless.
 
 Config (`~/.config/trakt-cli/sync.yaml`, or `TRAKT_SYNC_CONFIG`):
 
