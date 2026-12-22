@@ -198,14 +198,15 @@ func (it upNextItem) When() time.Time {
 // ParseUpNext decodes one shelf page: items, channel id→name, next token.
 // Items are nil when the page has no item list, except on the page that ends
 // the list. The last page with items can still have a token; the page after it
-// is then the Up Next shelf without items and without a token.
+// is then the Up Next shelf without an items key and without a token. A null
+// item list is not that page.
 func ParseUpNext(body []byte) ([]upNextItem, map[string]string, string, error) {
 	var page struct {
 		Data struct {
 			Shelf struct {
-				ID        string       `json:"id"`
-				Items     []upNextItem `json:"items"`
-				NextToken string       `json:"nextToken"`
+				ID        string          `json:"id"`
+				Items     json.RawMessage `json:"items"` // nil only when the key is missing
+				NextToken string          `json:"nextToken"`
 			} `json:"shelf"`
 			Channels map[string]struct {
 				Name string `json:"name"`
@@ -219,8 +220,12 @@ func ParseUpNext(body []byte) ([]upNextItem, map[string]string, string, error) {
 	for k, v := range page.Data.Channels {
 		ch[k] = v.Name
 	}
-	items := page.Data.Shelf.Items
-	if items == nil && page.Data.Shelf.ID == upNextShelf && page.Data.Shelf.NextToken == "" {
+	var items []upNextItem
+	if raw := page.Data.Shelf.Items; raw != nil {
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, nil, "", fmt.Errorf("tv.apple.com Up Next: %w", err)
+		}
+	} else if page.Data.Shelf.ID == upNextShelf && page.Data.Shelf.NextToken == "" {
 		items = []upNextItem{}
 	}
 	for i := range items {

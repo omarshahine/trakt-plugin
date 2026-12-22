@@ -540,6 +540,7 @@ func TestUpNextPageWithoutItems(t *testing.T) {
 		{"empty last page", []string{shelfPage(1, "more"), `{"data":{"shelf":{"items":[]}}}`}, 1, false},
 		{"empty Up Next", []string{`{"data":{"shelf":{"items":[]}}}`}, 0, false},
 		{"last page without an item list", []string{shelfPage(1, "more"), shelfPage(2, "more"), endPage}, 2, false},
+		{"later page with a null item list", []string{shelfPage(1, "more"), `{"data":{"shelf":{"id":"uts.col.UpNext","items":null}}}`}, 1, true},
 		{"later page for another shelf", []string{shelfPage(1, "more"), `{"data":{"shelf":{"id":"uts.col.Other"}}}`}, 1, true},
 		{"middle page without an item list", []string{shelfPage(1, "more"), `{"data":{"shelf":{"id":"uts.col.UpNext","nextToken":"more"}}}`}, 1, true},
 		{"later page without a shelf", []string{shelfPage(1, "more"), `{"data":{}}`}, 1, true},
